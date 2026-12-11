@@ -497,8 +497,9 @@ MEMBER_SOURCES = {s["name"] for s in SOURCES if s.get("members") is True}
 MEMBER_BLOCKED_NAMES = re.compile(
     r"\belmhurst\b|\becmk\b|\bquidos\b|\bstroma\b|\bsterling\b|\bNHER\b|\bfocus ?360\b|\bkestrel\b"
     r"|\btrust ?mark\b|\bapproved organisations?\b|\baccredit|\bcertification bod(?:y|ies)\b"
-    r"|\bMCS\b|\bUKAS\b|\bPAS ?Hub\b|\bretrofit academy\b|\bscheme operat"
-    r"|\b(?:energy assessor|assessor|EPC|accreditation) schemes?\b|\bscheme operating requirements\b"
+    r"|\bMCS\b|\bUKAS\b|\bPAS ?Hub\b|\bretrofit academy\b|\bscheme operat|\bsava\b|\bBRE\b|\bCIBSE\b"
+    r"|\b(?:energy assessor|assessor|EPC|accreditation|certification|competent persons?) schemes?\b"
+    r"|\bscheme operating requirements\b"
     r"|\b(?:lodg(?:e)?ment|rd ?sap|sap|epc|assessor|software) software\b|\bsoftware (?:launch|release|update|version)\b",
     re.I)
 _MONTH_RX = (r"(jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|june?|july?|aug(?:ust)?"

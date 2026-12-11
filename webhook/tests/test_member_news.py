@@ -81,6 +81,11 @@ check("MCS, UKAS, PAS Hub, Retrofit Academy and scheme wording are kept out",
 check("an item naming lodging software or a scheme is kept out, whoever published it",
       R(item("n1", "ECMK launches new RdSAP 10 software")) and R(item("n2", "Stroma and Elmhurst merge"))
       and R(item("n3", "New lodgement software version released")) and R(item("n4", "Update", summary="Accreditation schemes must report by March")))
+check("Sava, BRE, CIBSE, certification scheme and competent person scheme wording are kept out",
+      all(R(item(f"a{n}", t)) for n, t in enumerate([
+          "Sava publishes new guidance", "BRE releases SAP 10.3 update", "CIBSE guide revised",
+          "Changes to certification schemes", "Competent person scheme review", "Competent persons schemes: consultation"]))
+      and R(item("a-ok", "Breathable walls: guidance")) == "")
 check("an 'Approved Document' title is not caught by the scheme rule", R(item("ad", "Approved Document L: 2026 edition")) == "")
 check("a GOV.UK statistics release notice is kept out",
       R(item("st", "Household energy efficiency statistics", url="https://www.gov.uk/government/statistics/announcements/hees-dec")))
