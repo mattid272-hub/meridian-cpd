@@ -8,7 +8,7 @@ Claude: read this file at the start of every session, then the project docs in t
 
 ## What Meridian CPD is
 
-An automated CPD platform for UK Domestic Energy Assessors, Retrofit Assessors and Retrofit Coordinators, written from primary sources and sold as PDF courses with certificates issued on completion. Trading name of FistralAI Ltd (company 17091704, England and Wales). Run by Matt Davies and Ceri Pearce, both practising assessors.
+An automated CPD platform for UK Domestic Energy Assessors, Retrofit Assessors and Retrofit Coordinators, written from primary sources and sold as PDF courses with certificates issued on completion. Trading name of FistralAI Ltd (company 17091704, England and Wales). Founded and run by Matt Davies, a practising DEA and Retrofit Assessor.
 
 - **Site:** meridiancpd.co.uk (GitHub Pages from `landing-page/`, DNS at GoDaddy)
 - **App:** app.meridiancpd.co.uk (FastAPI in `webhook/`, Railway service laudable-eagerness, auto-deploys from `main`)
@@ -29,7 +29,7 @@ CLAUDE.md                       this file
 MERIDIAN_SYSTEM.md              original system design and curriculum map (historical; the catalogue in webhook/main.py is the truth)
 ACCREDITATION_ACTION_PACK.md    accreditation-body approach notes
 webhook/                        the app: main.py (routes, catalogue, checkout, certificates, members area, admin), outreach.py (drip sender), certificate_generator.py, email_sender.py, settings.py, migrations/, tests/, DEPLOY.md
-landing-page/                   the public site (index, courses.html with the catalogue array, pricing, verify, legal pages, CNAME)
+landing-page/                   the public site (index, courses.html with the catalogue array, join.html the subscription-only page for paid ads (noindex), pricing, verify, legal pages, CNAME)
 courses/                        one folder per course: <id>.md source and the built PDF (PDFs are git-ignored; the live copies are in Supabase Storage); build scripts
 content-engine/                 the twice-monthly course generator (paused) and its sources.json / reference_library.json
 logo/                           brand assets
@@ -56,7 +56,7 @@ Only on Matt's Mac, never in the repo: `Meridian Ire&Sco/` (unreviewed Irish and
 
 Done: site, app, checkout, certificates, members area, admin, 37-course library (rewritten against current sources, autumn 2026), outreach sender (corporate wave 1 running from 23 October), social schedule to 24 November, jurisdiction labels (PR 24).
 
-In progress: Ireland (seven draft courses MER-IE-001 to 007 written from the DEAP Guide 4.3.1 portal, the Code of Practice v1.6, TGD L 2022 and TGD F 2019; platform route agreed as "integrated"; nothing sold until SEAI confirms in writing how an independent provider's course is treated under the CPD policy and an Irish BER assessor has lodged a Meridian certificate), Scotland (two draft courses; 27 of 37 library courses apply there as they stand), HEM course series (back burner until the government response to the January 2026 HEM-for-EPCs consultation), admin news banner, £99 price rise on 1 January.
+In progress: Ireland (seven draft courses MER-IE-001 to 007 written from the DEAP Guide 4.3.1 portal, the Code of Practice v1.6, TGD L 2022 and TGD F 2019; platform route agreed as "integrated"; nothing sold until SEAI confirms in writing how an independent provider's course is treated under the CPD policy and an Irish BER assessor has lodged a Meridian certificate), Scotland (two draft courses; 27 of 37 library courses apply there as they stand), HEM course series (back burner until the government response to the January 2026 HEM-for-EPCs consultation), admin news banner, £99 price rise on 1 January (the price-lock wording on index.html and join.html changes that day).
 
 Matt's touchpoints: merge PRs; send the SEAI email and the Irish-assessor ask; Ceri's yes on social post 11; reshare LinkedIn page posts from his profile; Instagram connection; ad spend caps.
 
