@@ -110,6 +110,30 @@ main._clean_email = lambda e: str(e or "").strip().lower()
 at(OPEN); reset(a_at_x=[RD])
 t = c.get("/free/" + G).text
 check("page: says until Monday 28 December", "Free until Monday 28 December, one per person." in t)
+check("page: says we will email them, with a box to refuse", "We'll also email you now and then" in t and 'name="no_offers"' in t)
+check("page: another free course has neither", 'name="no_offers"' not in c.get("/free/MER-DEA-001").text)
+refused = []
+main.outreach.suppress = lambda db, e, why: refused.append(e)
+main.outreach.is_suppressed = lambda db, e: e in refused
+main.outreach.unsubscribe_url = lambda e: "https://app/unsubscribe?e=" + e
+r = c.post("/free/" + G, data={"email": "b@x.co", "no_offers": "1"})
+check("claim: ticking the box is saved and the claim still goes on", refused == ["b@x.co"] and r.status_code == 303)
+c.post("/free/" + G, data={"email": "n2@x.co"})
+check("claim: not ticking it saves nothing", refused == ["b@x.co"])
+r = c.post("/free/" + G, data={"email": "nope"})
+check("claim: no email address, no course", r.status_code == 400 and "does not look like an email" in r.text)
+why = {"tick@x.co": main.GIVEAWAY_REFUSAL, "bounce@x.co": "bounced"}
+old_db = main.supabase
+class _Rows:
+    def __init__(s): s.e = None
+    def select(s, *a): return s
+    def eq(s, k, v): s.e = v; return s
+    def execute(s): return types.SimpleNamespace(data=[{"reason": why[s.e]}] if s.e in why else [])
+main.supabase = types.SimpleNamespace(table=lambda t: _Rows())
+main._carry_refusal("tick@x.co", "right@x.co"); main._carry_refusal("bounce@x.co", "right2@x.co")
+main.supabase = old_db
+check("a refusal follows a corrected address; a bounce does not", "right@x.co" in refused and "right2@x.co" not in refused)
+check("offers: notice, or nothing after a refusal", main._giveaway_offers("a@x.co") == "notice" and main._giveaway_offers("b@x.co") == "none")
 check("page: another course is unchanged", "The free course is one per person." in c.get("/free/MER-DEA-001").text)
 r = c.post("/free/" + G, data={"email": "a@x.co"})
 check("page: a free member goes on to checkout", r.status_code == 303 and "stripe.com" in r.headers["location"] and G in r.headers["location"])
@@ -123,6 +147,7 @@ s = main.stripe.StripeObject.construct_from({"id": "cs_live_gift0000001", "creat
 main._thanks_signin_open = lambda *a: False
 m = {"id": "m0", "email": "a@x.co", "plan": "single", "marketing_consent": True}
 at(OPEN); p = main._thanks_page(s, [CLAIM], m).body.decode()
+check("thanks: says we will email, with a way to stop, and does not ask as if we had not", "stop these emails" in p and "unsubscribe?e=a@x.co" in p and "Only if you say yes" not in main._thanks_page(s, [CLAIM], dict(m, marketing_consent=None)).body.decode())
 check("thanks: £79 line before 1 January", "£79 a year until 31 December" in p and "/#offer" in p)
 at(datetime(2027,1,1,0,0,tzinfo=UK)); p = main._thanks_page(s, [CLAIM], m).body.decode()
 check("thanks: no £79 from 1 January", "£79" not in p and "/#offer" in p)

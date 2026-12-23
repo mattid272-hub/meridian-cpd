@@ -6,6 +6,7 @@ from urllib.parse import quote
 
 import httpx
 
+import outreach
 from settings import APP_URL, APP_HOST
 
 RESEND_API = "https://api.resend.com/emails"
@@ -65,6 +66,7 @@ async def send_course_email(
     part: int | None = None,
     parts_total: int | None = None,
     held_parts: list[str] | None = None,
+    offers: str = "ask",
 ):
     """The course email. pdf_url is the file that is the course: the written PDF, or the
     slide deck for a deck course, in which case notes_url is the written PDF that goes
@@ -153,6 +155,18 @@ Save both for your records."""
     else:
         files_section = "Your course PDF is attached to this email. Download and save it for your records."
 
+    offers_section = f"""Would you like to hear about new courses and tools from Meridian CPD? Only if you say yes:
+
+Yes, keep me posted → {APP_URL}/my-cpd/consent/yes?{consent_query}
+
+No thanks, just this course → {APP_URL}/my-cpd/consent/no?{consent_query}"""
+    if offers == "notice":   # a giveaway claim: the claim form has said we will email them
+        offers_section = f"""We'll email you now and then about Meridian courses and membership. To stop these emails:
+
+{outreach.unsubscribe_url(to_email)}"""
+    elif offers == "none":
+        offers_section = "Your courses and certificates are always in My CPD: " + f"{APP_URL}/my-cpd"
+
     series_section = ""
     if series_title and part and parts_total:
         series_section = f"""
@@ -182,11 +196,7 @@ Certificate details:
 • Check your own scheme's CPD rules
 
 ─────────────────────────────
-Would you like to hear about new courses and tools from Meridian CPD? Only if you say yes:
-
-Yes, keep me posted → {APP_URL}/my-cpd/consent/yes?{consent_query}
-
-No thanks, just this course → {APP_URL}/my-cpd/consent/no?{consent_query}
+{offers_section}
 ─────────────────────────────
 
 Questions? Reply to this email.
@@ -312,7 +322,7 @@ async def send_unsubscribe_goodbye_email(to_email: str):
 
 As requested, we've removed your address from all future Meridian CPD marketing emails.
 
-You won't hear from us again.
+We will still send your certificates and login links.
 
 If you change your mind at any point, you're always welcome back at meridiancpd.co.uk.
 

@@ -203,7 +203,52 @@ LOGO_URL = os.environ.get("LOGO_URL", "")  # Set this env var when new logo is r
 _SUPABASE_URL = os.environ["SUPABASE_URL"]
 
 
+# Every address handed out for a course file is a signed one that stops working within
+# FILE_LINK_SECONDS, so a copied link is no use to anyone else. This works whether the
+# `courses` bucket is public or private, and it is what lets the bucket be private. One
+# call signs every course file, and the answers are reused while they have life left.
+FILE_LINK_SECONDS = 3600
+_FILE_LINK_MIN_LEFT = 900
+_file_links: dict = {}        # filename -> (address, expiry as time.time())
+_file_links_failed_at = 0.0
+
+
+def _sign_file_links(filename: str) -> None:
+    bucket = supabase.storage.from_("courses")
+    now = time.time()
+    names = {filename}
+    for cid in COURSES:
+        if cid != "SUBSCRIPTION":
+            names.add(f"{cid}.pdf")
+            if _is_deck(cid):
+                names.add(f"{cid}-deck.pdf")
+    try:
+        rows = bucket.create_signed_urls(sorted(names), FILE_LINK_SECONDS)
+        for row in rows:
+            if row.get("signedURL") and not row.get("error") and row.get("path"):
+                _file_links[row["path"]] = (row["signedURL"], now + FILE_LINK_SECONDS)
+    except Exception as e:
+        print(f"Course files: signing them together failed ({type(e).__name__}); signing {filename} alone")
+    if _file_links.get(filename, ("", 0))[1] < now + _FILE_LINK_MIN_LEFT:
+        row = bucket.create_signed_url(filename, FILE_LINK_SECONDS)
+        _file_links[filename] = (row["signedURL"], now + FILE_LINK_SECONDS)
+
+
 def _storage_url(filename: str) -> str:
+    global _file_links_failed_at
+    now = time.time()
+    url, expires = _file_links.get(filename, ("", 0))
+    if url and expires - now > _FILE_LINK_MIN_LEFT:
+        return url
+    if now - _file_links_failed_at > 30:
+        try:
+            _sign_file_links(filename)
+            return _file_links[filename][0]
+        except Exception as e:
+            _file_links_failed_at = now
+            print(f"ACTION NEEDED: could not make a signed address for {filename} ({type(e).__name__}: {e})")
+    if url and expires > now:
+        return url
     return f"{_SUPABASE_URL}/storage/v1/object/public/courses/{filename}"
 
 
@@ -850,6 +895,8 @@ async def handle_checkout(session):
             # subscription still gets its member, so the subscription events can find it.
             return
 
+    giveaway_order = (_is_free_single_order(amount, plan, course_keys, series_id)
+                      and giveaway_open(course_keys[0], _session_time(session)))
     if not recorded and _is_free_single_order(amount, plan, course_keys, series_id) \
             and had_free_course(email, except_session=session_id, course=course_keys[0],
                                 when=_session_time(session)):
@@ -941,6 +988,7 @@ async def handle_checkout(session):
                     course_id=cid,
                     completion_link=completion_link,
                     is_subscription=False,
+                    offers=_giveaway_offers(email) if giveaway_order else "ask",
                     **_course_email_kwargs(cid, held),
                 )
             except Exception as e:
@@ -1136,6 +1184,8 @@ async def resend_order_emails(member: dict, purchases: list) -> int:
             link = f"{BASE_URL}/complete/{token}" if token else None
             await send_course_email(to_email=email, to_name=name, course_title=str(course["title"]),
                                     course_id=cid, completion_link=link, is_subscription=False,
+                                    offers=_giveaway_offers(email) if any(
+                                        p.get("course_id") == cid and _is_giveaway_row(p) for p in purchases) else "ask",
                                     **_course_email_kwargs(cid))
         sent += 1
     return sent
@@ -1234,6 +1284,12 @@ def _thanks_page(s, purchases: list, member: dict, notice: str = "", status_code
   <p class="small">Now and then we add courses and tools for assessors. Would you like an email when we do?
   Only if you say yes, and you can change your mind at any time.</p>
   <div style="display:flex;gap:10px">{btn("yes", "Yes, keep me posted", True)}{btn("no", "No thanks", False)}</div>"""
+    if email and any(_is_giveaway_row(p) for p in purchases):
+        # The claim form has already said we will email them, so do not ask as if we had not.
+        ask = "" if _giveaway_offers(email) == "none" else f"""
+  <h2>Emails from Meridian</h2>
+  <p class="small">We'll email you now and then about Meridian courses and membership. If you'd rather we
+  didn't, <a href="{_esc(outreach.unsubscribe_url(email))}">stop these emails</a>.</p>"""
     start = ""
     if _thanks_signin_open(s, purchases, member):
         start = f"""
@@ -1584,6 +1640,30 @@ def _is_giveaway_row(p: dict) -> bool:
     return GIVEAWAY_FROM <= at < GIVEAWAY_UNTIL + timedelta(days=1)
 
 
+def _giveaway_offers(email: str) -> str:
+    """What the emails and pages for a giveaway claim say about marketing. The claim form
+    has already said we will email them, with a box to refuse. 'notice': say so again, with
+    a way to stop. 'none': they have said no (or it cannot be checked), so say nothing."""
+    try:
+        member = _member_by_email(email) or {}
+        said_no = member.get("marketing_consent") is False or outreach.is_suppressed(supabase, email)
+    except Exception as e:
+        print(f"Giveaway: could not read the email choice ({type(e).__name__})")
+        return "none"
+    return "none" if said_no else "notice"
+
+
+GIVEAWAY_REFUSAL = "no emails: giveaway claim form"
+
+
+def _carry_refusal(old_email: str, new_email: str) -> None:
+    """A refusal ticked on the giveaway form follows the person to their corrected address.
+    Only that refusal: a mistyped address that bounced says nothing about the right one."""
+    rows = supabase.table("outreach_suppressed").select("reason").eq("email", old_email).execute().data or []
+    if any(r.get("reason") == GIVEAWAY_REFUSAL for r in rows) and not outreach.is_suppressed(supabase, new_email):
+        outreach.suppress(supabase, new_email, GIVEAWAY_REFUSAL)
+
+
 def had_free_course(email: str, except_session: str = "", course: str = "", when: datetime | None = None) -> bool:
     """True if this address already holds a free course from an order other than
     except_session. For the giveaway course while it is open, only an earlier free copy of
@@ -1645,8 +1725,13 @@ def _free_form(key: str, email: str = "", problem: str = "", status_code: int = 
     if giveaway_open(key):
         last = GIVEAWAY_UNTIL - timedelta(seconds=1)
         terms = f"Free until {last:%A} {last.day} {last:%B}, one per person."
+        offers = f"""<p class="small" style="margin-top:16px">We'll also email you now and then about Meridian courses and
+    membership. You can stop them at any time. <a href="{SITE_URL}/privacy.html">Privacy</a></p>
+    <label for="no_offers" style="display:flex;gap:10px;align-items:flex-start;font-weight:400"><input type="checkbox"
+    id="no_offers" name="no_offers" value="1" style="width:20px;height:20px;margin:2px 0 0;flex:none">No emails about courses and membership, please</label>"""
     else:
         terms = "The free course is one per person."
+        offers = ""
     return _customer_page("Your free course", f"""
   <h1>Your free course</h1>
   <p><strong>{_esc(title)}</strong></p>
@@ -1655,6 +1740,7 @@ def _free_form(key: str, email: str = "", problem: str = "", status_code: int = 
   <form method="post" action="/free/{_esc(key)}">
     <label for="email">Email address</label>
     <input type="email" id="email" name="email" required autocomplete="email" value="{_esc(email)}">
+    {offers}
     <button type="submit">Continue</button>
   </form>""", status_code=status_code)
 
@@ -1700,6 +1786,14 @@ async def free_course_claim(key: str, request: Request):
     if not _valid_email(email):
         return _free_form(key, email, "That does not look like an email address. Please check it and try again.",
                           status_code=400)
+    if giveaway_open(key) and form.get("no_offers"):
+        try:
+            if not outreach.is_suppressed(supabase, email):
+                outreach.suppress(supabase, email, GIVEAWAY_REFUSAL)
+        except Exception as e:
+            print(f"ACTION NEEDED: {email} asked for no marketing emails on the giveaway form and it was not saved: {e}")
+            return _free_form(key, email, "We could not save your email choice just now. Please try again in a minute.",
+                              status_code=503)
     if had_free_course(email, course=key):
         print(f"Free course: turned away a second claim for {key}")
         return _free_course_used_page(email, key)
@@ -1754,6 +1848,12 @@ async def order_fix_email(request: Request):
 
     others = [p for p in _member_purchases(member["id"]) if p.get("stripe_session_id") != sid]
     certs = supabase.table("certificates").select("id").eq("member_id", member["id"]).execute().data or []
+    try:
+        _carry_refusal(old_email, new_email)
+    except Exception as e:
+        print(f"ACTION NEEDED: could not carry the email choice for order {sid} to the corrected address: {e}")
+        return _thanks_page(s, purchases, member, status_code=503,
+                            notice="We could not change the address just now. Please try again in a minute.")
     customer_id = _session_customer(s)
     holder = move_orders(member, purchases, new_email, rename_ok=not others and not certs,
                          customer_id=customer_id)
@@ -2636,7 +2736,7 @@ p{{color:#5C6B5D;line-height:1.6;font-size:15px}}
   <a class="logo" href="https://meridiancpd.co.uk">MERIDIAN <span>CPD</span></a>
   <h2>You have been unsubscribed.</h2>
   <p>We have removed <strong>{email}</strong> from all future Meridian CPD marketing emails.<br>
-  You will not hear from us again.</p>
+  We will still send your certificates and login links.</p>
   <p style="margin-top:24px;font-size:13px;color:#8A9E8B">
   Changed your mind? Email <a href="mailto:hello@meridiancpd.co.uk" style="color:#4d7c0f">hello@meridiancpd.co.uk</a>
   and we will reinstate you.</p>
@@ -4515,6 +4615,10 @@ async def admin_fix_email(member_id: str, request: Request, credentials=Depends(
         return _admin_fix_email_form(member, purchases, "That is already their address.", 400)
 
     customer_id = member.get("stripe_customer_id") or ""
+    try:
+        _carry_refusal(old_email, new_email)
+    except Exception as e:
+        print(f"ACTION NEEDED: could not carry the email choice of member {member_id} to the new address: {e}")
     holder = move_orders(member, purchases, new_email, rename_ok=True, customer_id=customer_id)
     _update_stripe_email(customer_id, new_email)
     if member.get("plan") == "subscription":
@@ -5272,8 +5376,9 @@ async def admin_system(credentials=Depends(_check_admin)):
         for label, url in _files(cid):
             try:
                 async with httpx.AsyncClient(timeout=6) as client:
-                    r = await client.head(url)
-                out.append((label, r.status_code))
+                    # A GET that reads only the status: signed addresses are made for GET.
+                    async with client.stream("GET", url) as r:
+                        out.append((label, r.status_code))
             except Exception:
                 out.append((label, None))
         return cid, out

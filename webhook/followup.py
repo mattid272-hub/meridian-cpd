@@ -431,10 +431,29 @@ def _last_outreach_send(db, email: str) -> datetime | None:
     return latest
 
 
+# The Christmas 2026 giveaway: its claim form says we will email the person about courses and
+# membership and has a box to refuse (a refusal goes on the suppression list), so a claimant
+# who has not refused gets the marketing steps whatever FREE_FOLLOWUP_CONSENT says.
+GIVEAWAY_NOTICE_COURSE = "MER-ALL-020"
+GIVEAWAY_NOTICE_FROM = datetime(2026, 12, 24, tzinfo=UK)   # the form with the notice went live late on the 23rd
+GIVEAWAY_NOTICE_UNTIL = datetime(2026, 12, 30, tzinfo=UK)
+
+
+def _told_by_giveaway(purchases: list) -> bool:
+    for p in purchases:
+        at = _parse(p.get("purchased_at"))
+        if (p.get("course_id") == GIVEAWAY_NOTICE_COURSE and float(p.get("amount_gbp") or 0) == 0
+                and at and GIVEAWAY_NOTICE_FROM <= at < GIVEAWAY_NOTICE_UNTIL):
+            return True
+    return False
+
+
 def _consent_ok(member: dict, step: str) -> bool:
     consent = member.get("marketing_consent")
     if consent is False:
         return False
+    if member.get("told_by_giveaway"):
+        return True
     if step in MARKETING_STEPS or step.startswith("monthly:"):
         return consent is True or consent_mode() == "not_no"
     return True
@@ -502,6 +521,7 @@ def plan(db, now: datetime, courses: dict | None = None) -> dict:
         if not free:
             continue
         takers += 1
+        m["told_by_giveaway"] = _told_by_giveaway(by_member.get(m["id"], []))
         cid = free.get("course_id")
         comps = db.table("completions").select("course_id, completed_at, completion_token") \
             .eq("member_id", m["id"]).eq("course_id", cid).execute().data or []

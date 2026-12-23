@@ -289,11 +289,15 @@ assert [a["filename"] for a in att] == ["MER-DEA-002.pdf"] and "Part " not in bo
 print("10 course email: slides plus notes attached, series position and the held part explained")
 
 # 11. Admin: the system check looks for both files of a deck course
+class FakeStream:
+    def __init__(s, code): s.status_code = code
+    async def __aenter__(s): return s
+    async def __aexit__(s, *a): return False
 class FakeHTTP:
     def __init__(s, **k): pass
     async def __aenter__(s): return s
     async def __aexit__(s, *a): return False
-    async def head(s, url): return types.SimpleNamespace(status_code=404 if url.endswith("MER-ALL-021.pdf") else 200)
+    def stream(s, m, url): return FakeStream(404 if url.endswith("MER-ALL-021.pdf") else 200)
 main.httpx.AsyncClient = FakeHTTP
 r = c.get("/admin/system", auth=("admin", "test-admin")); t = " ".join(r.text.split()); assert r.status_code == 200
 n_live = sum(1 for k in main.COURSES if k != "SUBSCRIPTION" and main.is_available(k))
