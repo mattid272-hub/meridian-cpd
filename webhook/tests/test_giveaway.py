@@ -47,14 +47,14 @@ PAID = {"course_id": "MER-ALL-022", "amount_gbp": 19.99, "stripe_session_id": "c
 
 from datetime import datetime, timedelta
 G, UK = "MER-ALL-020", main._UK
-OPEN, BEFORE, AFTER = datetime(2026,12,29,10,tzinfo=UK), datetime(2026,12,27,23,59,59,tzinfo=UK), datetime(2027,1,6,0,0,tzinfo=UK)
+OPEN, BEFORE, AFTER = datetime(2026,12,24,10,tzinfo=UK), datetime(2026,12,22,23,59,59,tzinfo=UK), datetime(2026,12,29,0,0,tzinfo=UK)
 NOW = OPEN
 main._now_uk = lambda: NOW
 def at(t):
     global NOW
     NOW = t
 RD = dict(FREE, purchased_at="2026-10-22T10:00:00+00:00")
-CLAIM = {"course_id": G, "amount_gbp": 0, "stripe_session_id": "cs_live_gift0000001", "purchased_at": "2026-12-29T10:00:00Z"}
+CLAIM = {"course_id": G, "amount_gbp": 0, "stripe_session_id": "cs_live_gift0000001", "purchased_at": "2026-12-24T10:00:00Z"}
 def run_checkout(sid, amount, ref="MER-DEA-001", price="price_single", email="a@x.co", subscription=None, created=None):
     made = []
     main.get_or_create_member = lambda e, n, c, plan: MEMBERS.setdefault(e, {"id": f"m{len(MEMBERS)}", "email": e})
@@ -78,7 +78,7 @@ def run_checkout(sid, amount, ref="MER-DEA-001", price="price_single", email="a@
     return made
 
 
-check("dates: closed just before 28 Dec, open at midnight, open to the end of 5 Jan, closed on 6 Jan",
+check("dates: closed just before 23 Dec, open at midnight, open to the end of 28 Dec, closed on 29 Dec",
       [main.giveaway_open(G, x) for x in (BEFORE, BEFORE + timedelta(seconds=1), AFTER - timedelta(seconds=1), AFTER)] == [False, True, True, False])
 check("only the named course", not main.giveaway_open("MER-DEA-001") and not main.giveaway_open(""))
 reset(a_at_x=[RD])
@@ -109,14 +109,14 @@ c = TestClient(main.app, follow_redirects=False)
 main._clean_email = lambda e: str(e or "").strip().lower()
 at(OPEN); reset(a_at_x=[RD])
 t = c.get("/free/" + G).text
-check("page: says until Tuesday 5 January", "Free until Tuesday 5 January, one per person." in t)
+check("page: says until Monday 28 December", "Free until Monday 28 December, one per person." in t)
 check("page: another course is unchanged", "The free course is one per person." in c.get("/free/MER-DEA-001").text)
 r = c.post("/free/" + G, data={"email": "a@x.co"})
 check("page: a free member goes on to checkout", r.status_code == 303 and "stripe.com" in r.headers["location"] and G in r.headers["location"])
 reset(a_at_x=[RD, CLAIM])
 check("page: a repeat claim points to My CPD", "You already have this course" in c.post("/free/" + G, data={"email": "a@x.co"}).text)
 at(AFTER)
-check("page: closed on 6 January", "This giveaway has closed" in c.get("/free/" + G).text and "This giveaway has closed" in c.post("/free/" + G, data={"email": "n@x.co"}).text)
+check("page: closed on 29 December", "This giveaway has closed" in c.get("/free/" + G).text and "This giveaway has closed" in c.post("/free/" + G, data={"email": "n@x.co"}).text)
 check("page: other free links still work after it", "Enter your email" in c.get("/free/MER-DEA-001").text)
 
 s = main.stripe.StripeObject.construct_from({"id": "cs_live_gift0000001", "created": int(OPEN.timestamp()), "customer_details": {"email": "a@x.co"}}, "k")

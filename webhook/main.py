@@ -1544,8 +1544,8 @@ def _uk_time(name: str, default: str) -> datetime:
 
 
 GIVEAWAY_COURSE = os.environ.get("GIVEAWAY_COURSE", "MER-ALL-020").strip().upper()
-GIVEAWAY_FROM = _uk_time("GIVEAWAY_FROM", "2026-12-28T00:00:00")
-GIVEAWAY_UNTIL = _uk_time("GIVEAWAY_UNTIL", "2027-01-06T00:00:00")   # exclusive: last day Tue 5 Jan
+GIVEAWAY_FROM = _uk_time("GIVEAWAY_FROM", "2026-12-23T00:00:00")
+GIVEAWAY_UNTIL = _uk_time("GIVEAWAY_UNTIL", "2026-12-29T00:00:00")   # exclusive: last day Mon 28 Dec
 FOUNDER_PRICE_ENDS = datetime(2027, 1, 1, tzinfo=_UK)
 
 
