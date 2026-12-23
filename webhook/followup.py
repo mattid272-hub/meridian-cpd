@@ -7,7 +7,7 @@ The sequence Matt approved on 6 November 2026:
               if it was never completed; while FREE_FOLLOWUP_PRICE_RISE is on, the £79
               version carries a heads-up (£99 from 1 January 2027; the site's founder line,
               subscribe before then and you keep £79 for as long as you stay)
-  3. price    the annual price rises to £99 on 1 January 2027: once, between 1 and 23
+  3. price    the annual price rises to £99 on 1 January 2027: once, between 1 and 31
               December 2026, and only while checkout still charges £79 and
               FREE_FOLLOWUP_PRICE_RISE is on (Matt sets it once the £99 line is live on the
               site); it covers what 'next' says, so 'next' is not sent after it
@@ -76,7 +76,9 @@ POLL_DAYS = 3
 NUDGE_AFTER_DAYS = 14
 NEXT_AFTER_COMPLETION_DAYS = 7
 PRICE_NOTICE_FROM = datetime(2026, 12, 1, tzinfo=UK)
-PRICE_NOTICE_UNTIL = datetime(2026, 12, 24, tzinfo=UK)   # exclusive: the last day is 23 December
+PRICE_NOTICE_UNTIL = datetime(2027, 1, 1, tzinfo=UK)   # exclusive: the last day is 31 December, the last day at £79
+# No email from this sequence on these days (UK dates): Christmas Eve to the bank holiday.
+QUIET_DAYS = {(2026, 12, d) for d in (24, 25, 26, 27, 28)}
 
 ANNUAL_PRICES = (79, 99)   # the annual prices the approved texts are written for
 PRICE_CACHE_HOURS = 6
@@ -145,7 +147,7 @@ def consent_mode() -> str:
 
 
 def price_rise_notice_on() -> bool:
-    """FREE_FOLLOWUP_PRICE_RISE=on lets the price-rise email go (1 to 23 December, while
+    """FREE_FOLLOWUP_PRICE_RISE=on lets the price-rise email go (1 to 31 December, while
     checkout still charges £79). Default off: Matt turns it on once the £99 line is live
     on meridiancpd.co.uk, so the email never says something the site does not."""
     return os.environ.get("FREE_FOLLOWUP_PRICE_RISE", "off").strip().lower() == "on"
@@ -185,7 +187,7 @@ def annual_price_gbp(now: datetime | None = None) -> int | None:
 
 def in_send_window(now: datetime) -> bool:
     now = now.astimezone(UK)
-    if now.weekday() >= 5:
+    if now.weekday() >= 5 or (now.year, now.month, now.day) in QUIET_DAYS:
         return False
     return SEND_FROM <= (now.hour, now.minute) < SEND_UNTIL
 
