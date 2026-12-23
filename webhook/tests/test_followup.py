@@ -326,6 +326,11 @@ check("and nothing more goes to that address", not any(m["to"][0] == first["emai
 # Not outside the window, not by the scheduler when off
 check("the send window is weekdays 09:00 to 17:00", followup.in_send_window(NOV_20) and not followup.in_send_window(datetime(2026, 11, 21, 10, 0, tzinfo=UK))
       and not followup.in_send_window(datetime(2026, 11, 20, 8, 59, tzinfo=UK)))
+check("nothing goes from Christmas Eve to the 28 December bank holiday, and it goes again on Tuesday 29 December",
+      not any(followup.in_send_window(datetime(2026, 12, d_, 10, 0, tzinfo=UK)) for d_ in (24, 25, 26, 27, 28))
+      and followup.in_send_window(datetime(2026, 12, 29, 10, 0, tzinfo=UK)))
+check("the price-rise email's last day is 31 December",
+      followup.PRICE_NOTICE_UNTIL == datetime(2027, 1, 1, tzinfo=UK))
 
 # ── The words ──
 BANNED = ["accredited", "approved", "Elmhurst", "Stroma", "Quidos", "ECMK", "Sterling", "NHER", "TrustMark",
