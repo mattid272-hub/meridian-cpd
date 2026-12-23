@@ -323,6 +323,14 @@ check("a bounce goes on the suppression list and is marked in the log",
 res = go(db, DEC_07 + timedelta(days=14))
 check("and nothing more goes to that address", not any(m["to"][0] == first["email"] for m in sent[2:]))
 
+g = lambda at, amt=0, cid="MER-ALL-020": [{"course_id": cid, "amount_gbp": amt, "purchased_at": at}]
+check("a giveaway claim counts as told once the notice was up, and only then",
+      followup._told_by_giveaway(g("2026-12-24T09:00:00+00:00")) and not followup._told_by_giveaway(g("2026-12-23T22:44:00+00:00"))
+      and not followup._told_by_giveaway(g("2026-12-24T09:00:00+00:00", 19.99)) and not followup._told_by_giveaway(g("2026-12-24T09:00:00+00:00", 0, "MER-DEA-001")))
+check("told by the giveaway: marketing steps go unless they said no",
+      followup._consent_ok({"marketing_consent": None, "told_by_giveaway": True}, "price")
+      and not followup._consent_ok({"marketing_consent": False, "told_by_giveaway": True}, "price"))
+
 # Not outside the window, not by the scheduler when off
 check("the send window is weekdays 09:00 to 17:00", followup.in_send_window(NOV_20) and not followup.in_send_window(datetime(2026, 11, 21, 10, 0, tzinfo=UK))
       and not followup.in_send_window(datetime(2026, 11, 20, 8, 59, tzinfo=UK)))
