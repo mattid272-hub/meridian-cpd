@@ -1653,6 +1653,17 @@ def _giveaway_offers(email: str) -> str:
     return "none" if said_no else "notice"
 
 
+GIVEAWAY_REFUSAL = "no emails: giveaway claim form"
+
+
+def _carry_refusal(old_email: str, new_email: str) -> None:
+    """A refusal ticked on the giveaway form follows the person to their corrected address.
+    Only that refusal: a mistyped address that bounced says nothing about the right one."""
+    rows = supabase.table("outreach_suppressed").select("reason").eq("email", old_email).execute().data or []
+    if any(r.get("reason") == GIVEAWAY_REFUSAL for r in rows) and not outreach.is_suppressed(supabase, new_email):
+        outreach.suppress(supabase, new_email, GIVEAWAY_REFUSAL)
+
+
 def had_free_course(email: str, except_session: str = "", course: str = "", when: datetime | None = None) -> bool:
     """True if this address already holds a free course from an order other than
     except_session. For the giveaway course while it is open, only an earlier free copy of
@@ -1777,7 +1788,8 @@ async def free_course_claim(key: str, request: Request):
                           status_code=400)
     if giveaway_open(key) and form.get("no_offers"):
         try:
-            outreach.suppress(supabase, email, "no emails: giveaway claim form")
+            if not outreach.is_suppressed(supabase, email):
+                outreach.suppress(supabase, email, GIVEAWAY_REFUSAL)
         except Exception as e:
             print(f"ACTION NEEDED: {email} asked for no marketing emails on the giveaway form and it was not saved: {e}")
             return _free_form(key, email, "We could not save your email choice just now. Please try again in a minute.",
@@ -1836,6 +1848,12 @@ async def order_fix_email(request: Request):
 
     others = [p for p in _member_purchases(member["id"]) if p.get("stripe_session_id") != sid]
     certs = supabase.table("certificates").select("id").eq("member_id", member["id"]).execute().data or []
+    try:
+        _carry_refusal(old_email, new_email)
+    except Exception as e:
+        print(f"ACTION NEEDED: could not carry the email choice for order {sid} to the corrected address: {e}")
+        return _thanks_page(s, purchases, member, status_code=503,
+                            notice="We could not change the address just now. Please try again in a minute.")
     customer_id = _session_customer(s)
     holder = move_orders(member, purchases, new_email, rename_ok=not others and not certs,
                          customer_id=customer_id)
@@ -2718,7 +2736,7 @@ p{{color:#5C6B5D;line-height:1.6;font-size:15px}}
   <a class="logo" href="https://meridiancpd.co.uk">MERIDIAN <span>CPD</span></a>
   <h2>You have been unsubscribed.</h2>
   <p>We have removed <strong>{email}</strong> from all future Meridian CPD marketing emails.<br>
-  You will not hear from us again.</p>
+  We will still send your certificates and login links.</p>
   <p style="margin-top:24px;font-size:13px;color:#8A9E8B">
   Changed your mind? Email <a href="mailto:hello@meridiancpd.co.uk" style="color:#4d7c0f">hello@meridiancpd.co.uk</a>
   and we will reinstate you.</p>
@@ -4597,6 +4615,10 @@ async def admin_fix_email(member_id: str, request: Request, credentials=Depends(
         return _admin_fix_email_form(member, purchases, "That is already their address.", 400)
 
     customer_id = member.get("stripe_customer_id") or ""
+    try:
+        _carry_refusal(old_email, new_email)
+    except Exception as e:
+        print(f"ACTION NEEDED: could not carry the email choice of member {member_id} to the new address: {e}")
     holder = move_orders(member, purchases, new_email, rename_ok=True, customer_id=customer_id)
     _update_stripe_email(customer_id, new_email)
     if member.get("plan") == "subscription":

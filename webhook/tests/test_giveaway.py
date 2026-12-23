@@ -122,6 +122,17 @@ c.post("/free/" + G, data={"email": "n2@x.co"})
 check("claim: not ticking it saves nothing", refused == ["b@x.co"])
 r = c.post("/free/" + G, data={"email": "nope"})
 check("claim: no email address, no course", r.status_code == 400 and "does not look like an email" in r.text)
+why = {"tick@x.co": main.GIVEAWAY_REFUSAL, "bounce@x.co": "bounced"}
+old_db = main.supabase
+class _Rows:
+    def __init__(s): s.e = None
+    def select(s, *a): return s
+    def eq(s, k, v): s.e = v; return s
+    def execute(s): return types.SimpleNamespace(data=[{"reason": why[s.e]}] if s.e in why else [])
+main.supabase = types.SimpleNamespace(table=lambda t: _Rows())
+main._carry_refusal("tick@x.co", "right@x.co"); main._carry_refusal("bounce@x.co", "right2@x.co")
+main.supabase = old_db
+check("a refusal follows a corrected address; a bounce does not", "right@x.co" in refused and "right2@x.co" not in refused)
 check("offers: notice, or nothing after a refusal", main._giveaway_offers("a@x.co") == "notice" and main._giveaway_offers("b@x.co") == "none")
 check("page: another course is unchanged", "The free course is one per person." in c.get("/free/MER-DEA-001").text)
 r = c.post("/free/" + G, data={"email": "a@x.co"})

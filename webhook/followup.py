@@ -435,7 +435,7 @@ def _last_outreach_send(db, email: str) -> datetime | None:
 # membership and has a box to refuse (a refusal goes on the suppression list), so a claimant
 # who has not refused gets the marketing steps whatever FREE_FOLLOWUP_CONSENT says.
 GIVEAWAY_NOTICE_COURSE = "MER-ALL-020"
-GIVEAWAY_NOTICE_FROM = datetime(2026, 12, 23, 23, 0, tzinfo=UK)
+GIVEAWAY_NOTICE_FROM = datetime(2026, 12, 24, tzinfo=UK)   # the form with the notice went live late on the 23rd
 GIVEAWAY_NOTICE_UNTIL = datetime(2026, 12, 30, tzinfo=UK)
 
 

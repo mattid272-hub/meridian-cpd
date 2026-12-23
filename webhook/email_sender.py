@@ -322,7 +322,7 @@ async def send_unsubscribe_goodbye_email(to_email: str):
 
 As requested, we've removed your address from all future Meridian CPD marketing emails.
 
-You won't hear from us again.
+We will still send your certificates and login links.
 
 If you change your mind at any point, you're always welcome back at meridiancpd.co.uk.
 
