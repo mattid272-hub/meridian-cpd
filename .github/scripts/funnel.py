@@ -195,6 +195,23 @@ def not_finished_yesterday(data: dict, now: datetime):
     return ", ".join(_gbp(s.get("amount_total")) for s in left[:MAX_LISTED]) + more
 
 
+GIVEAWAY_COURSE = "MER-ALL-020"   # claimable once on top of the ordinary free course
+
+
+def refused_free(session: dict, members: list | None, purchases: list) -> bool:
+    """A £0 checkout the app turned away on purpose: that address has already had its free
+    course (see handle_checkout in webhook/main.py). The giveaway course is counted apart."""
+    email = str(session.get("email") or "").strip().lower()
+    if not email or session.get("amount_total") != 0:
+        return False
+    ids = {m.get("id") for m in members or [] if str(m.get("email") or "").strip().lower() == email}
+    had = {p.get("course_id") for p in purchases
+           if p.get("member_id") in ids and not is_test(p) and float(p.get("amount_gbp") or 0) == 0}
+    if str(session.get("ref") or "").upper() == GIVEAWAY_COURSE:
+        return GIVEAWAY_COURSE in had
+    return bool(had - {GIVEAWAY_COURSE, "SUBSCRIPTION", "SERIES"})
+
+
 def red_lines(data: dict, now: datetime) -> list:
     """What needs Matt today, most urgent first. Empty when nothing does."""
     w = windows(now)
@@ -225,7 +242,8 @@ def red_lines(data: dict, now: datetime) -> list:
         recorded = {o["session"] for o in orders(purchases)}
         unrecorded = [s["id"] for s in sessions
                       if s.get("status") == "complete" and s.get("id") not in recorded
-                      and inside(s.get("created"), (w["week"][0], now - RECORD_GRACE))]
+                      and inside(s.get("created"), (w["week"][0], now - RECORD_GRACE))
+                      and not refused_free(s, data.get("members"), purchases)]
         if unrecorded:
             lines.append(f"Stripe took {len(unrecorded)} order{'s' if len(unrecorded) != 1 else ''} "
                          f"the app has not recorded: {_ids(unrecorded)}. "
