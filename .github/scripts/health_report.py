@@ -100,7 +100,8 @@ def health():
 
 
 def stripe_sessions():
-    """Checkout sessions created since the report's first day: id, created, status, amount."""
+    """Checkout sessions created since the report's first day: id, created, status, amount,
+    course and buyer (the last two only to tell a refused free order from a lost one)."""
     if not STRIPE_KEY:
         return None
     out, after = [], None
@@ -114,7 +115,9 @@ def stripe_sessions():
         r.raise_for_status()
         body = r.json()
         out += [{"id": s.get("id"), "created": s.get("created"), "status": s.get("status"),
-                 "amount_total": s.get("amount_total")} for s in body.get("data", [])]
+                 "amount_total": s.get("amount_total"),
+                 "ref": s.get("client_reference_id"),
+                 "email": (s.get("customer_details") or {}).get("email")} for s in body.get("data", [])]
         if not body.get("has_more") or not body.get("data"):
             return out
         after = body["data"][-1]["id"]
@@ -125,7 +128,7 @@ print("Gathering report data...")
 data = {
     "health":          q("app /health", health),
     "stripe_sessions": q("Stripe checkout sessions", stripe_sessions),
-    "members":         q("members", lambda: rows("members", "id, plan, stripe_customer_id, joined_at, marketing_consent")),
+    "members":         q("members", lambda: rows("members", "id, email, plan, stripe_customer_id, joined_at, marketing_consent")),
     "purchases":       q("purchases", purchases),
     "last_free_order": q("last free order", last_free_order),
     "opened":          q("courses opened", lambda: rows("completions", "downloaded_at", "downloaded_at")),

@@ -138,6 +138,19 @@ def test_each_red_line():
         d["stripe_sessions"].append({"id": "cs_live_lost", "created": int(YDAY.timestamp()), "status": "complete", "amount_total": 7900})
     assert red(unrecorded) == ["Stripe took 1 order the app has not recorded: cs_live_lost. "
                                "Resend them from Stripe > Developers > Webhooks."]
+    # A second free course is refused by the app on purpose: not a lost order. A first one,
+    # a paid one, and a first giveaway claim still are.
+    def free_order(email, amount=0, ref="MER-DEA-001"):
+        def change(d):
+            d["members"][0]["email"] = "Had@x.co"
+            d["stripe_sessions"].append({"id": "cs_live_f", "created": int(YDAY.timestamp()), "status": "complete",
+                                         "amount_total": amount, "email": email, "ref": ref})
+        return change
+    assert red(free_order("had@x.co")) == []
+    assert len(red(free_order("new@x.co"))) == 1
+    assert len(red(free_order("had@x.co", 7900))) == 1
+    assert len(red(free_order("had@x.co", ref="MER-ALL-020"))) == 1
+
     def four_lost(d):
         for i in range(4):
             d["stripe_sessions"].append({"id": f"cs_live_l{i}", "created": int(YDAY.timestamp()), "status": "complete"})
