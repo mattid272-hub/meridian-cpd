@@ -18,26 +18,30 @@ from contextlib import asynccontextmanager
 import uuid
 import hmac
 import hashlib
+import threading
 import time
 from datetime import datetime, timezone, timedelta
 from html import escape as _esc
-from urllib.parse import quote
+from urllib.parse import quote, urlencode
 
 import stripe
 from fastapi import FastAPI, HTTPException, Request, Response, Depends, Cookie
-from fastapi.responses import HTMLResponse, RedirectResponse
+from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
 from fastapi.security import HTTPBasic, HTTPBasicCredentials
+from starlette.background import BackgroundTask
 import httpx
 from supabase import create_client
 
-from email_sender import send_course_email, send_certificate_email, send_unsubscribe_goodbye_email, consent_token
+from email_sender import send_course_email, send_certificate_email, send_reflection_email, send_unsubscribe_goodbye_email, consent_token
 from certificate_generator import generate_certificate
+from cpd_record import generate_cpd_record
 from course_text import COURSE_TEXT
 import member_ui
 from settings import APP_URL, SITE_URL
 import outreach
 import news
 import followup
+import meta_capi
 
 
 @asynccontextmanager
@@ -91,7 +95,86 @@ class _AnswerHeadRequests:
         await self.app({**scope, "method": "GET"}, receive, send_without_body)
 
 
+# The Meta Pixel and cookie banner go only on app pages whose address carries no token,
+# email address or checkout session id: the pixel sends the page address to Meta. /thanks,
+# /complete, /my-cpd/login, /unsubscribe, /download, /verify and /admin are left out on purpose.
+# The certificate check pages (/verify) are left out too: their address carries the
+# certificate number and the page shows the holder's name.
+_PIXEL_PAGES = ("/my-cpd", "/my-cpd/dashboard")
+
+
+def _pixel_page(path: str) -> bool:
+    return path in _PIXEL_PAGES
+
+
+class _MetaPixel:
+    """Adds the banner and pixel script (meta_capi.script_tag) before </body> on the pages
+    above. Does nothing while META_PIXEL_ID is not set."""
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if (scope.get("type") != "http" or scope.get("method") != "GET"
+                or not _pixel_page(scope.get("path", "")) or not meta_capi.browser_enabled()):
+            return await self.app(scope, receive, send)
+        start, chunks = None, []
+
+        async def buffer(message):
+            nonlocal start
+            if message["type"] == "http.response.start":
+                start = message
+                return
+            if message["type"] != "http.response.body":
+                return await send(message)
+            chunks.append(message.get("body", b""))
+            if message.get("more_body"):
+                return
+            body = b"".join(chunks)
+            headers = [(k, v) for k, v in start.get("headers", [])]
+            ctype = dict(headers).get(b"content-type", b"")
+            if start.get("status") == 200 and ctype.startswith(b"text/html") and b"</body>" in body:
+                tag = meta_capi.script_tag().encode()
+                i = body.rfind(b"</body>")
+                body = body[:i] + tag + body[i:]
+                headers = [(k, v) for k, v in headers if k != b"content-length"]
+                headers.append((b"content-length", str(len(body)).encode()))
+            await send({**start, "headers": headers})
+            await send({"type": "http.response.body", "body": body})
+
+        await self.app(scope, receive, buffer)
+
+
+class _ReferrerPolicy:
+    """Referrer-Policy: strict-origin on every response. Some app addresses carry a private
+    token, email address or checkout session id (/complete, /thanks, /my-cpd/login, /download,
+    /unsubscribe, /verify). Without this header a link from one of those pages to a page that
+    runs the Meta Pixel (My CPD, or the public site after Accept) would pass the full address
+    on as the referrer. With it, only https://app.meridiancpd.co.uk is ever passed on, and
+    nothing at all from https to http."""
+
+    HEADER = (b"referrer-policy", b"strict-origin")
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope.get("type") != "http":
+            return await self.app(scope, receive, send)
+
+        async def with_policy(message):
+            if message["type"] == "http.response.start":
+                headers = [(k, v) for k, v in message.get("headers", []) if k.lower() != b"referrer-policy"]
+                headers.append(self.HEADER)
+                message = {**message, "headers": headers}
+            await send(message)
+
+        await self.app(scope, receive, with_policy)
+
+
+app.add_middleware(_MetaPixel)
 app.add_middleware(_AnswerHeadRequests)
+app.add_middleware(_ReferrerPolicy)
 
 # ── Clients ───────────────────────────────────────────────────────────────────
 stripe.api_key = os.environ["STRIPE_SECRET_KEY"]
@@ -120,7 +203,52 @@ LOGO_URL = os.environ.get("LOGO_URL", "")  # Set this env var when new logo is r
 _SUPABASE_URL = os.environ["SUPABASE_URL"]
 
 
+# Every address handed out for a course file is a signed one that stops working within
+# FILE_LINK_SECONDS, so a copied link is no use to anyone else. This works whether the
+# `courses` bucket is public or private, and it is what lets the bucket be private. One
+# call signs every course file, and the answers are reused while they have life left.
+FILE_LINK_SECONDS = 3600
+_FILE_LINK_MIN_LEFT = 900
+_file_links: dict = {}        # filename -> (address, expiry as time.time())
+_file_links_failed_at = 0.0
+
+
+def _sign_file_links(filename: str) -> None:
+    bucket = supabase.storage.from_("courses")
+    now = time.time()
+    names = {filename}
+    for cid in COURSES:
+        if cid != "SUBSCRIPTION":
+            names.add(f"{cid}.pdf")
+            if _is_deck(cid):
+                names.add(f"{cid}-deck.pdf")
+    try:
+        rows = bucket.create_signed_urls(sorted(names), FILE_LINK_SECONDS)
+        for row in rows:
+            if row.get("signedURL") and not row.get("error") and row.get("path"):
+                _file_links[row["path"]] = (row["signedURL"], now + FILE_LINK_SECONDS)
+    except Exception as e:
+        print(f"Course files: signing them together failed ({type(e).__name__}); signing {filename} alone")
+    if _file_links.get(filename, ("", 0))[1] < now + _FILE_LINK_MIN_LEFT:
+        row = bucket.create_signed_url(filename, FILE_LINK_SECONDS)
+        _file_links[filename] = (row["signedURL"], now + FILE_LINK_SECONDS)
+
+
 def _storage_url(filename: str) -> str:
+    global _file_links_failed_at
+    now = time.time()
+    url, expires = _file_links.get(filename, ("", 0))
+    if url and expires - now > _FILE_LINK_MIN_LEFT:
+        return url
+    if now - _file_links_failed_at > 30:
+        try:
+            _sign_file_links(filename)
+            return _file_links[filename][0]
+        except Exception as e:
+            _file_links_failed_at = now
+            print(f"ACTION NEEDED: could not make a signed address for {filename} ({type(e).__name__}: {e})")
+    if url and expires > now:
+        return url
     return f"{_SUPABASE_URL}/storage/v1/object/public/courses/{filename}"
 
 
@@ -760,7 +888,23 @@ async def handle_checkout(session):
         return
     if not course_keys:
         print(f"ACTION NEEDED: session {session_id} paid for a price this app does not know "
-              f"(client_reference_id={client_ref!r}). Check STRIPE_PRICE_* in Railway; nothing was sent.")
+              f"(client_reference_id={client_ref!r}, amount {amount}). Check STRIPE_PRICE_* in "
+              f"Railway; no course was recorded or sent.")
+        if not _g(session, "subscription"):
+            # Stop here: creating the member first left an account with nothing in it. A
+            # subscription still gets its member, so the subscription events can find it.
+            return
+
+    giveaway_order = (_is_free_single_order(amount, plan, course_keys, series_id)
+                      and giveaway_open(course_keys[0], _session_time(session)))
+    if not recorded and _is_free_single_order(amount, plan, course_keys, series_id) \
+            and had_free_course(email, except_session=session_id, course=course_keys[0],
+                                when=_session_time(session)):
+        # A second free course for the same address: not recorded, not sent. /thanks tells
+        # the buyer. Nothing was charged, so there is nothing to refund.
+        print(f"FREE COURSE REFUSED: session {session_id} is a second free course "
+              f"({course_keys[0]}) for an address that has already had one. Nothing recorded or sent.")
+        return
 
     todo = [k for k in course_keys if k not in emailed]
     if recorded and not todo:
@@ -844,6 +988,7 @@ async def handle_checkout(session):
                     course_id=cid,
                     completion_link=completion_link,
                     is_subscription=False,
+                    offers=_giveaway_offers(email) if giveaway_order else "ask",
                     **_course_email_kwargs(cid, held),
                 )
             except Exception as e:
@@ -1039,6 +1184,8 @@ async def resend_order_emails(member: dict, purchases: list) -> int:
             link = f"{BASE_URL}/complete/{token}" if token else None
             await send_course_email(to_email=email, to_name=name, course_title=str(course["title"]),
                                     course_id=cid, completion_link=link, is_subscription=False,
+                                    offers=_giveaway_offers(email) if any(
+                                        p.get("course_id") == cid and _is_giveaway_row(p) for p in purchases) else "ask",
                                     **_course_email_kwargs(cid))
         sent += 1
     return sent
@@ -1137,6 +1284,12 @@ def _thanks_page(s, purchases: list, member: dict, notice: str = "", status_code
   <p class="small">Now and then we add courses and tools for assessors. Would you like an email when we do?
   Only if you say yes, and you can change your mind at any time.</p>
   <div style="display:flex;gap:10px">{btn("yes", "Yes, keep me posted", True)}{btn("no", "No thanks", False)}</div>"""
+    if email and any(_is_giveaway_row(p) for p in purchases):
+        # The claim form has already said we will email them, so do not ask as if we had not.
+        ask = "" if _giveaway_offers(email) == "none" else f"""
+  <h2>Emails from Meridian</h2>
+  <p class="small">We'll email you now and then about Meridian courses and membership. If you'd rather we
+  didn't, <a href="{_esc(outreach.unsubscribe_url(email))}">stop these emails</a>.</p>"""
     start = ""
     if _thanks_signin_open(s, purchases, member):
         start = f"""
@@ -1146,6 +1299,15 @@ def _thanks_page(s, purchases: list, member: dict, notice: str = "", status_code
     <input type="hidden" name="session_id" value="{_esc(_g(s, 'id', ''))}">
     <button type="submit">Go to My CPD</button>
   </form>"""
+    offer = ""
+    if any(_is_giveaway_row(p) for p in purchases) and member.get("plan") != "subscription":
+        line = ("Annual membership is £79 a year until 31 December. £99 from 1 January 2027. Subscribe before "
+                "then and you keep £79 for as long as you stay." if _now_uk() < FOUNDER_PRICE_ENDS else
+                "Annual membership gives you every course in the library.")
+        offer = f"""
+  <h2>The rest of the library</h2>
+  <p>{line}</p>
+  <p><a href="{SITE_URL}/#offer">See annual membership</a></p>"""
     return _customer_page("Thank you", f"""
   <h1>Thank you for your order</h1>
   {note}
@@ -1153,6 +1315,7 @@ def _thanks_page(s, purchases: list, member: dict, notice: str = "", status_code
   <div class="addr">{_esc(email)}</div>
   <p class="small">It should arrive within a few minutes. If you cannot see it, check your junk or spam folder.</p>
   {start}
+  {offer}
   {ask}
   {fix}""", status_code=status_code)
 
@@ -1256,6 +1419,9 @@ async def order_thanks(request: Request):
   bought, and we will sort it out.</p>""", status_code=404)
 
     purchases = _order_purchases(sid)
+    if not purchases and _refused_free_order(s):
+        ref = str(_g(s, "client_reference_id", "") or "").upper()
+        return _free_course_used_page(_session_email(s), ref, ordered=True)
     if not purchases:
         # Stripe sends the buyer here and tells this app about the order separately, usually
         # within seconds. Wait for it rather than show an empty page.
@@ -1273,7 +1439,379 @@ async def order_thanks(request: Request):
   <a href="mailto:hello@meridiancpd.co.uk">hello@meridiancpd.co.uk</a> and we will send it straight away.</p>""")
 
     member = _member(purchases[0]["member_id"]) or {}
-    return _thanks_page(s, purchases, member)
+    page = _thanks_page(s, purchases, member)
+    if meta_capi.server_enabled() and meta_capi.consented(request):
+        # Lead (free course) or Purchase, server side only; see meta_capi.py.
+        ev = meta_capi.order_event(s, purchases, member.get("email") or _session_email(s), request, _g)
+        page.background = BackgroundTask(meta_capi.send, [ev])
+    return page
+
+
+# ── Buy links that name the course (/buy/<course or series id>) ────────────────
+# A Payment Link shows the same product name ("£19.99 course") whichever course the buy
+# button was for, so a buyer cannot see on Stripe's page what they are paying for. With
+# CHECKOUT_SESSIONS=on, /buy/MER-ALL-022 makes a Checkout Session on the same £19.99
+# price (STRIPE_PRICE_SINGLE; /buy/FW-HEATING on STRIPE_PRICE_SERIES) with the course or
+# series named above the Pay button, and the same client_reference_id the Payment Link
+# carries, so the webhook records the sale exactly as before. Off (the default), or if
+# Stripe refuses the session, /buy sends the buyer to the Payment Link they get today.
+# No price, product or Payment Link is created or changed. The annual subscription is not
+# sold here: its buttons stay on its own Payment Link.
+PAYMENT_LINK_SINGLE = "https://buy.stripe.com/9B6bJ0bsefk72j02zE73G00"
+PAYMENT_LINK_SERIES = "https://buy.stripe.com/7sYaEWfIu8VJ7Dkdei73G02"
+
+
+def checkout_sessions_on() -> bool:
+    return os.environ.get("CHECKOUT_SESSIONS", "off").strip().lower() == "on"
+
+
+def _buy_item(key: str) -> tuple[str, str]:
+    """('course' | 'series' | '', the catalogue key) for a /buy id that is on sale."""
+    key = (key or "").strip().upper()
+    if key in SERIES and series_courses(key) and not any(k in UNDER_REVIEW for k in series_courses(key)):
+        return "series", key
+    if key in COURSES and key != "SUBSCRIPTION" and key not in UNDER_REVIEW:
+        return "course", key
+    return "", key
+
+
+def buy_message(kind: str, key: str) -> str:
+    """The line Stripe shows above the Pay button."""
+    if kind == "series":
+        s = SERIES[key]
+        parts = "; ".join(f"Part {i}: {_short_course_title(COURSES[k]['title'])}"
+                          for i, k in enumerate(s["courses"], 1))
+        return f"You are buying {s['title']}, all three parts. {parts}."
+    return f"You are buying one course: {COURSES[key]['title']} ({key})."
+
+
+def _short_course_title(title: str) -> str:
+    """'Heating Series, Part 1: How Heat Pumps Work' -> 'How Heat Pumps Work'."""
+    return re.sub(r"^.*Series, Part \d+:\s*", "", str(title))
+
+
+def _payment_link_url(kind: str, key: str, code: str = "") -> str:
+    params = {"client_reference_id": key}
+    if kind == "course" and code:
+        params["prefilled_promo_code"] = code
+    base = PAYMENT_LINK_SERIES if kind == "series" else PAYMENT_LINK_SINGLE
+    return base + "?" + urlencode(params)
+
+
+def _promotion_code_id(code: str) -> str:
+    """The id of an active Stripe promotion code (read only), or '' if there is none."""
+    try:
+        found = stripe.PromotionCode.list(code=code, active=True, limit=1)
+        data = _g(found, "data", []) or []
+        return str(_g(data[0], "id", "") or "") if data else ""
+    except Exception as e:
+        print(f"Could not look up promotion code {code!r}: {e}")
+        return ""
+
+
+def checkout_session_params(kind: str, key: str, code: str = "") -> dict:
+    """The Checkout Session for one course or one series, on the existing price."""
+    price = os.environ.get("STRIPE_PRICE_SERIES" if kind == "series" else "STRIPE_PRICE_SINGLE", "")
+    cancel = (f"{SITE_URL}/courses.html#{key.lower()}" if kind == "series"
+              else f"{SITE_URL}/courses.html?open={key}")
+    params = {
+        "mode": "payment",
+        "line_items": [{"price": price, "quantity": 1}],
+        "client_reference_id": key,
+        "metadata": {"series": key} if kind == "series" else {"course_id": key},
+        "custom_text": {"submit": {"message": buy_message(kind, key)}},
+        "success_url": f"{APP_URL}/thanks?session_id={{CHECKOUT_SESSION_ID}}",
+        "cancel_url": cancel,
+        "customer_creation": "always",
+        "name_collection": {"individual": {"enabled": True}},
+    }
+    promo = _promotion_code_id(code) if (kind == "course" and code) else ""
+    if promo:
+        params["discounts"] = [{"promotion_code": promo}]
+    else:
+        params["allow_promotion_codes"] = True
+    return params
+
+
+@app.get("/buy/{key}")
+async def buy(key: str, code: str = ""):
+    kind, key = _buy_item(key)
+    if not kind:
+        return RedirectResponse(f"{SITE_URL}/courses.html", status_code=302)
+    code = re.sub(r"[^A-Za-z0-9_-]", "", code or "")[:40].upper()
+    if kind == "course" and code and code == FREE_CODE.upper():
+        # The free course is claimed with the email first (/free), once per person.
+        return RedirectResponse(f"{APP_URL}/free/{key}", status_code=302)
+    price_var = "STRIPE_PRICE_SERIES" if kind == "series" else "STRIPE_PRICE_SINGLE"
+    if checkout_sessions_on() and os.environ.get(price_var, ""):
+        try:
+            s = stripe.checkout.Session.create(**checkout_session_params(kind, key, code))
+            url = str(_g(s, "url", "") or "")
+            if url:
+                return RedirectResponse(url, status_code=303)
+        except Exception as e:
+            print(f"ACTION NEEDED: could not start a checkout for {key} ({type(e).__name__}: {e}); "
+                  f"sent the buyer to the Payment Link instead.")
+    return RedirectResponse(_payment_link_url(kind, key, code), status_code=302)
+
+
+# ── The free course, once per person (board row mer-free-code-reuse) ─────────────
+# MERIDIAN10 is a Stripe promotion code for one £19.99 course. Every checkout makes a new
+# Stripe customer, so Stripe's own "once per customer" limit never sees a returning buyer,
+# and the same address could take free course after free course. Two checks close that:
+#   1. /free/<course id> asks for the email first, turns away an address that has already
+#      had a free course, and opens the checkout with that address fixed and the discount
+#      applied here (no code typed at Stripe on this route).
+#   2. The webhook backstop: a £0 single-course order from an address that already has a
+#      £0 course from an earlier order is not recorded or sent, and /thanks says why. This
+#      also covers the Payment Links, where a code can still be typed at Stripe.
+# A different address each time gets past both; that is a limit of any email check.
+
+def _is_free_course_row(p: dict) -> bool:
+    """A real (not admin test) £0 purchase of one single course."""
+    cid = str(p.get("course_id") or "")
+    if not cid or cid in ("SUBSCRIPTION", "SERIES") or p.get("series_id"):
+        return False
+    if _is_test_purchase(p):
+        return False
+    try:
+        return float(p.get("amount_gbp") or 0) == 0
+    except (TypeError, ValueError):
+        return False
+
+
+# ── The giveaway: one named course, free to anyone, between two dates ─────────────
+# While it is open, everyone can claim the giveaway course once, whether or not they have
+# had their free course already, and claiming it does not use the free course up. It opens
+# and closes by the clock; after it closes, /free/<that course> says so. A checkout begun
+# before the close still counts if it is completed after it. GIVEAWAY_COURSE="" (or "off")
+# in Railway stops it at once.
+_UK = followup.UK
+
+
+def _uk_time(name: str, default: str) -> datetime:
+    raw = os.environ.get(name, "").strip() or default
+    try:
+        when = datetime.fromisoformat(raw)
+    except ValueError:
+        print(f"ACTION NEEDED: {name}={raw!r} is not a date and time; using {default}")
+        when = datetime.fromisoformat(default)
+    return when if when.tzinfo else when.replace(tzinfo=_UK)
+
+
+GIVEAWAY_COURSE = os.environ.get("GIVEAWAY_COURSE", "MER-ALL-020").strip().upper()
+GIVEAWAY_FROM = _uk_time("GIVEAWAY_FROM", "2026-12-23T00:00:00")
+GIVEAWAY_UNTIL = _uk_time("GIVEAWAY_UNTIL", "2026-12-29T00:00:00")   # exclusive: last day Mon 28 Dec
+FOUNDER_PRICE_ENDS = datetime(2027, 1, 1, tzinfo=_UK)
+
+
+def _now_uk() -> datetime:
+    return datetime.now(_UK)
+
+
+def giveaway_open(key: str, when: datetime | None = None) -> bool:
+    return bool(key) and key == GIVEAWAY_COURSE and GIVEAWAY_FROM <= (when or _now_uk()) < GIVEAWAY_UNTIL
+
+
+def giveaway_over(key: str) -> bool:
+    return bool(key) and key == GIVEAWAY_COURSE and _now_uk() >= GIVEAWAY_UNTIL
+
+
+def _session_time(s) -> datetime | None:
+    """When the checkout was opened, so an order begun before the close is honoured."""
+    try:
+        created = float(_g(s, "created", 0) or 0)
+    except (TypeError, ValueError):
+        created = 0
+    return datetime.fromtimestamp(created, _UK) if created else None
+
+
+def _is_giveaway_row(p: dict) -> bool:
+    """A £0 claim of the giveaway course made while it was open (a day's grace for a
+    checkout finished late)."""
+    if str(p.get("course_id") or "") != GIVEAWAY_COURSE or not _is_free_course_row(p):
+        return False
+    try:
+        at = datetime.fromisoformat(str(p.get("purchased_at")).replace("Z", "+00:00"))
+    except ValueError:
+        return False
+    if at.tzinfo is None:
+        at = at.replace(tzinfo=timezone.utc)
+    return GIVEAWAY_FROM <= at < GIVEAWAY_UNTIL + timedelta(days=1)
+
+
+def _giveaway_offers(email: str) -> str:
+    """What the emails and pages for a giveaway claim say about marketing. The claim form
+    has already said we will email them, with a box to refuse. 'notice': say so again, with
+    a way to stop. 'none': they have said no (or it cannot be checked), so say nothing."""
+    try:
+        member = _member_by_email(email) or {}
+        said_no = member.get("marketing_consent") is False or outreach.is_suppressed(supabase, email)
+    except Exception as e:
+        print(f"Giveaway: could not read the email choice ({type(e).__name__})")
+        return "none"
+    return "none" if said_no else "notice"
+
+
+GIVEAWAY_REFUSAL = "no emails: giveaway claim form"
+
+
+def _carry_refusal(old_email: str, new_email: str) -> None:
+    """A refusal ticked on the giveaway form follows the person to their corrected address.
+    Only that refusal: a mistyped address that bounced says nothing about the right one."""
+    rows = supabase.table("outreach_suppressed").select("reason").eq("email", old_email).execute().data or []
+    if any(r.get("reason") == GIVEAWAY_REFUSAL for r in rows) and not outreach.is_suppressed(supabase, new_email):
+        outreach.suppress(supabase, new_email, GIVEAWAY_REFUSAL)
+
+
+def had_free_course(email: str, except_session: str = "", course: str = "", when: datetime | None = None) -> bool:
+    """True if this address already holds a free course from an order other than
+    except_session. For the giveaway course while it is open, only an earlier free copy of
+    that same course counts; at any other time a giveaway claim does not count. If the
+    database cannot be read, False: a genuine first-timer is never turned away because of
+    an outage (the order is logged for checking)."""
+    email = _clean_email(email)
+    if not email:
+        return False
+    try:
+        member = _member_by_email(email)
+        if not member:
+            return False
+        rows = [p for p in _member_purchases(member["id"])
+                if _is_free_course_row(p) and p.get("stripe_session_id") != except_session]
+        if giveaway_open(course, when):
+            return any(p.get("course_id") == course for p in rows)
+        return any(not _is_giveaway_row(p) or p.get("course_id") == course for p in rows)
+    except Exception as e:
+        print(f"ACTION NEEDED: could not check for an earlier free course for {email}: {e}")
+        return False
+
+
+def _is_free_single_order(amount: int, plan: str, course_keys: list, series_id: str) -> bool:
+    return (amount or 0) == 0 and plan == "single" and not series_id and len(course_keys) == 1 \
+        and course_keys[0] not in ("SUBSCRIPTION", "SERIES")
+
+
+def _refused_free_order(s) -> bool:
+    """A completed £0 one-course order the webhook turns away (see handle_checkout)."""
+    ref = str(_g(s, "client_reference_id", "") or "").upper()
+    return (_g(s, "mode") == "payment" and (_g(s, "amount_total", 0) or 0) == 0
+            and (not ref or (ref in COURSES and ref != "SUBSCRIPTION"))
+            and had_free_course(_session_email(s), except_session=str(_g(s, "id", "") or ""),
+                                course=ref, when=_session_time(s)))
+
+
+def _free_course_used_page(email: str, key: str, ordered: bool = False, status_code: int = 200) -> HTMLResponse:
+    course_link = f"{SITE_URL}/courses.html?open={key}" if key in COURSES else f"{SITE_URL}/courses.html"
+    extra = ("<p>Nothing was charged for this order, and it has not been sent.</p>" if ordered else "")
+    if giveaway_open(key):
+        return _customer_page("You already have this course", f"""
+  <h1>You already have this course</h1>
+  <p>It went to <strong>{_esc(email)}</strong> the first time, and it is in My CPD.</p>
+  {extra}
+  <p><a href="{BASE_URL}/my-cpd" style="display:block;text-align:center;margin-top:16px;padding:13px;background:#0D1F0E;color:white;font-size:15px;font-weight:700;border-radius:8px;text-decoration:none">Go to My CPD</a></p>""", status_code=status_code)
+    return _customer_page("Free course already used", f"""
+  <h1>You have already had your free course</h1>
+  <p>The free course is one per person, and <strong>{_esc(email)}</strong> has already had one.</p>
+  {extra}
+  <p>Annual membership gives you every course in the library.</p>
+  <p><a href="{SITE_URL}/#offer" style="display:block;text-align:center;margin-top:16px;padding:13px;background:#0D1F0E;color:white;font-size:15px;font-weight:700;border-radius:8px;text-decoration:none">See annual membership</a></p>
+  <p class="small">Or <a href="{course_link}">buy this course on its own</a>.</p>""", status_code=status_code)
+
+
+def _free_form(key: str, email: str = "", problem: str = "", status_code: int = 200) -> HTMLResponse:
+    title = str(COURSES[key]["title"])
+    note = f'<div class="err">{_esc(problem)}</div>' if problem else ""
+    if giveaway_open(key):
+        last = GIVEAWAY_UNTIL - timedelta(seconds=1)
+        terms = f"Free until {last:%A} {last.day} {last:%B}, one per person."
+        offers = f"""<p class="small" style="margin-top:16px">We'll also email you now and then about Meridian courses and
+    membership. You can stop them at any time. <a href="{SITE_URL}/privacy.html">Privacy</a></p>
+    <label for="no_offers" style="display:flex;gap:10px;align-items:flex-start;font-weight:400"><input type="checkbox"
+    id="no_offers" name="no_offers" value="1" style="width:20px;height:20px;margin:2px 0 0;flex:none">No emails about courses and membership, please</label>"""
+    else:
+        terms = "The free course is one per person."
+        offers = ""
+    return _customer_page("Your free course", f"""
+  <h1>Your free course</h1>
+  <p><strong>{_esc(title)}</strong></p>
+  {note}
+  <p>Enter your email and we will send the course there. There is nothing to pay. {terms}</p>
+  <form method="post" action="/free/{_esc(key)}">
+    <label for="email">Email address</label>
+    <input type="email" id="email" name="email" required autocomplete="email" value="{_esc(email)}">
+    {offers}
+    <button type="submit">Continue</button>
+  </form>""", status_code=status_code)
+
+
+def _giveaway_over_page(key: str) -> HTMLResponse:
+    return _customer_page("This giveaway has closed", f"""
+  <h1>This giveaway has closed</h1>
+  <p><strong>{_esc(str(COURSES[key]["title"]))}</strong> is no longer free.</p>
+  <p><a href="{SITE_URL}/courses.html?open={key}" style="display:block;text-align:center;margin-top:16px;padding:13px;background:#0D1F0E;color:white;font-size:15px;font-weight:700;border-radius:8px;text-decoration:none">See the course</a></p>
+  <p class="small">New to Meridian? <a href="{SITE_URL}/courses.html?open=MER-DEA-001">Your first course is free</a>.</p>""")
+
+
+def free_session_params(key: str, email: str, promo_id: str) -> dict:
+    """The free Checkout Session: the course on the existing price, the address fixed, the
+    free-course discount applied here, no codes typed at Stripe."""
+    params = checkout_session_params("course", key)
+    params.pop("allow_promotion_codes", None)
+    params["discounts"] = [{"promotion_code": promo_id}]
+    params["customer_email"] = email
+    params["metadata"] = {"course_id": key, "free_course": "yes"}
+    return params
+
+
+@app.get("/free/{key}", response_class=HTMLResponse)
+async def free_course_form(key: str):
+    kind, key = _buy_item(key)
+    if kind != "course":
+        return RedirectResponse(f"{SITE_URL}/courses.html", status_code=302)
+    if giveaway_over(key):
+        return _giveaway_over_page(key)
+    return _free_form(key)
+
+
+@app.post("/free/{key}", response_class=HTMLResponse)
+async def free_course_claim(key: str, request: Request):
+    kind, key = _buy_item(key)
+    if kind != "course":
+        return RedirectResponse(f"{SITE_URL}/courses.html", status_code=303)
+    if giveaway_over(key):
+        return _giveaway_over_page(key)
+    form = await request.form()
+    email = _clean_email(form.get("email"))
+    if not _valid_email(email):
+        return _free_form(key, email, "That does not look like an email address. Please check it and try again.",
+                          status_code=400)
+    if giveaway_open(key) and form.get("no_offers"):
+        try:
+            if not outreach.is_suppressed(supabase, email):
+                outreach.suppress(supabase, email, GIVEAWAY_REFUSAL)
+        except Exception as e:
+            print(f"ACTION NEEDED: {email} asked for no marketing emails on the giveaway form and it was not saved: {e}")
+            return _free_form(key, email, "We could not save your email choice just now. Please try again in a minute.",
+                              status_code=503)
+    if had_free_course(email, course=key):
+        print(f"Free course: turned away a second claim for {key}")
+        return _free_course_used_page(email, key)
+    if checkout_sessions_on() and os.environ.get("STRIPE_PRICE_SINGLE", ""):
+        promo = _promotion_code_id(FREE_CODE)
+        if promo:
+            try:
+                s = stripe.checkout.Session.create(**free_session_params(key, email, promo))
+                url = str(_g(s, "url", "") or "")
+                if url:
+                    return RedirectResponse(url, status_code=303)
+            except Exception as e:
+                print(f"ACTION NEEDED: could not start a free checkout for {key} ({type(e).__name__}: {e}); "
+                      f"sent the buyer to the Payment Link instead.")
+    # Checkout Sessions off or unavailable: the Payment Link with the address and code filled
+    # in. The address can still be changed there; the webhook backstop covers that.
+    url = _payment_link_url("course", key, FREE_CODE) + "&" + urlencode({"prefilled_email": email})
+    return RedirectResponse(url, status_code=303)
 
 
 @app.post("/thanks/email", response_class=HTMLResponse)
@@ -1310,6 +1848,12 @@ async def order_fix_email(request: Request):
 
     others = [p for p in _member_purchases(member["id"]) if p.get("stripe_session_id") != sid]
     certs = supabase.table("certificates").select("id").eq("member_id", member["id"]).execute().data or []
+    try:
+        _carry_refusal(old_email, new_email)
+    except Exception as e:
+        print(f"ACTION NEEDED: could not carry the email choice for order {sid} to the corrected address: {e}")
+        return _thanks_page(s, purchases, member, status_code=503,
+                            notice="We could not change the address just now. Please try again in a minute.")
     customer_id = _session_customer(s)
     holder = move_orders(member, purchases, new_email, rename_ok=not others and not certs,
                          customer_id=customer_id)
@@ -1627,6 +2171,9 @@ async def confirm_completion(token: str, request: Request):
 <a style="color:#4d7c0f" href="{BASE_URL}/my-cpd/dashboard">My CPD dashboard</a></p>
 </body></html>""")
 
+    st = _step_state(row["member_id"], course_id)
+    step = _step_form(f"/complete/{token}/feedback", f"{BASE_URL}/my-cpd/dashboard",
+                      ask_feedback=not st["feedback_given"], ask_reflection=not st["reflection"]) if st["live"] else ""
     email_note = (
         f"Your certificate has been emailed to <strong>{member_email}</strong>."
         if issued["email_sent"] else
@@ -1656,9 +2203,233 @@ async def confirm_completion(token: str, request: Request):
          <a href="{BASE_URL}/verify/{cert_number}">{BASE_URL.split("://", 1)[-1]}/verify/{cert_number}</a>
       </p>
       <p><a href="{BASE_URL}/my-cpd/dashboard">Back to my CPD dashboard →</a></p>
+      {step}
     </body>
     </html>
     """)
+
+
+# ── The optional step after completion: feedback for Meridian, the learner's reflection ──
+# Shown once the certificate has been issued (the declaration tick has been accepted), on
+# the emailed link's confirmation page and on the course page inside My CPD. Both parts
+# are optional and nothing about the certificate depends on them.
+#   Part A (feedback for Meridian) goes to course_feedback: one row per member per course.
+#     Read for the Friday review; never shown on a page.
+#   Part B (the learner's reflection) goes on the completion record (completions.
+#     reflection_learned / reflection_change / reflected_at), is shown under the course in
+#     My CPD and My certificates, and a copy is emailed to the learner.
+# Needs migrations/2026-11-09_completion_feedback.sql. Until it has run the step is not
+# shown at all, so nobody types an answer that cannot be kept.
+
+FEEDBACK_TEXT_MAX = 2000
+FEEDBACK_SCALE = ("yes", "partly", "no")
+_FEEDBACK_SCALE_LABEL = {"yes": "Yes", "partly": "Partly", "no": "No"}
+_feedback_ready_cache = {"ok": False, "checked": 0.0}
+
+
+def _feedback_ready() -> bool:
+    """True once the course_feedback table and the reflection columns exist. A yes is kept
+    for good; a no is checked again after five minutes."""
+    if _feedback_ready_cache["ok"]:
+        return True
+    if time.time() - _feedback_ready_cache["checked"] < 300:
+        return False
+    _feedback_ready_cache["checked"] = time.time()
+    try:
+        supabase.table("course_feedback").select("id").limit(1).execute()
+        supabase.table("completions").select("reflection_learned, reflection_change, reflected_at").limit(1).execute()
+    except Exception as e:
+        print(f"Completion feedback step off: run migrations/2026-11-09_completion_feedback.sql ({type(e).__name__})")
+        return False
+    _feedback_ready_cache["ok"] = True
+    return True
+
+
+def _clean_answer(raw, limit: int = FEEDBACK_TEXT_MAX) -> str:
+    """Free text from the step: control characters out (line breaks kept), at most `limit`
+    characters."""
+    text = str(raw or "").replace("\r\n", "\n").replace("\r", "\n").replace("\t", " ")
+    text = "".join(ch for ch in text if ch == "\n" or not _CONTROL_RE.match(ch))
+    text = re.sub(r"\n{3,}", "\n\n", text).strip()
+    return text[:limit].strip()
+
+
+def _step_state(member_id: str, course_id: str) -> dict:
+    """What this member has already given for this course: the reflection (if any) and
+    whether feedback is on file. Empty when the step is not live or the read fails."""
+    if not _feedback_ready():
+        return {"live": False, "reflection": None, "feedback_given": False}
+    try:
+        rows = supabase.table("completions").select(
+            "id, completed_at, reflection_learned, reflection_change, reflected_at").eq(
+            "member_id", member_id).eq("course_id", course_id).execute().data or []
+        reflection = next((r for r in rows if r.get("reflected_at")), None)
+        given = supabase.table("course_feedback").select("id").eq(
+            "member_id", member_id).eq("course_id", course_id).execute().data or []
+        return {"live": True, "reflection": reflection, "feedback_given": bool(given)}
+    except Exception as e:
+        print(f"Completion feedback: could not read the step state for {course_id} ({type(e).__name__}: {e})")
+        return {"live": False, "reflection": None, "feedback_given": False}
+
+
+def _reflections_by_course(member_id: str) -> dict:
+    """course_id → the completion row holding the member's reflection, for the member pages."""
+    if not _feedback_ready():
+        return {}
+    try:
+        rows = supabase.table("completions").select(
+            "course_id, reflection_learned, reflection_change, reflected_at").eq("member_id", member_id).execute().data or []
+    except Exception as e:
+        print(f"Completion feedback: could not read reflections ({type(e).__name__}: {e})")
+        return {}
+    return {r["course_id"]: r for r in rows if r.get("reflected_at")}
+
+
+_STEP_CSS = """<style>
+.fb { margin: 28px 0 0; padding: 22px; border: 1px solid rgba(127,140,127,.45); border-radius: 10px; text-align: left; }
+.fb h2 { font-size: 20px; margin: 0 0 4px; }
+.fb h3 { font-size: 16px; margin: 20px 0 8px; }
+.fb .q { margin: 12px 0 6px; font-weight: 600; font-size: 14.5px; }
+.fb .opts { display: flex; gap: 16px; flex-wrap: wrap; font-size: 14.5px; }
+.fb .opts label { display: inline-flex; align-items: center; gap: 6px; cursor: pointer; }
+.fb textarea { width: 100%; box-sizing: border-box; min-height: 84px; padding: 10px 12px; font: inherit; font-size: 15px;
+               border: 1px solid rgba(127,140,127,.6); border-radius: 6px; background: #fff; color: #0D1F0E; }
+.fb .hint { font-size: 13px; opacity: .8; margin: 2px 0 0; }
+.fb .acts { display: flex; gap: 16px; align-items: center; margin-top: 18px; flex-wrap: wrap; }
+.fb .save { background: #D4FF00; color: #0D1F0E; border: none; border-radius: 6px; padding: 12px 28px;
+            font: inherit; font-weight: 700; font-size: 15px; cursor: pointer; }
+.fb .skip { color: inherit; font-size: 14px; }
+.refl { margin: 8px 0 0; font-size: 14px; }
+.refl b { display: block; margin-top: 8px; }
+.refl p { margin: 2px 0 0; white-space: pre-wrap; }
+</style>"""
+
+
+def _step_form(action: str, skip_href: str, ask_feedback: bool, ask_reflection: bool) -> str:
+    """The optional step. Empty when there is nothing left to ask."""
+    if not (ask_feedback or ask_reflection):
+        return ""
+
+    def scale(name: str) -> str:
+        return "".join(f'<label><input type="radio" name="{name}" value="{v}"> {_FEEDBACK_SCALE_LABEL[v]}</label>'
+                       for v in FEEDBACK_SCALE)
+
+    part_a = f"""<h3>For Meridian</h3>
+  <div class="q">Was the course clear?</div><div class="opts">{scale("clear")}</div>
+  <div class="q">Was it useful for your work?</div><div class="opts">{scale("useful")}</div>
+  <div class="q"><label for="fb_comment">Anything wrong, missing or out of date?</label></div>
+  <textarea id="fb_comment" name="comment" maxlength="{FEEDBACK_TEXT_MAX}"></textarea>""" if ask_feedback else ""
+    part_b = f"""<h3>For your CPD record</h3>
+  <p class="hint">Saved with this course in My CPD and emailed to you.</p>
+  <div class="q"><label for="fb_learned">What have you learned?</label></div>
+  <textarea id="fb_learned" name="learned" maxlength="{FEEDBACK_TEXT_MAX}"></textarea>
+  <div class="q"><label for="fb_change">What will you do differently in your practice?</label></div>
+  <textarea id="fb_change" name="change" maxlength="{FEEDBACK_TEXT_MAX}"></textarea>""" if ask_reflection else ""
+    return f"""{_STEP_CSS}<form class="fb" method="post" action="{_esc(action)}" onsubmit="this.querySelector('button[type=submit]').disabled=true">
+  <h2>Optional</h2>
+  <p class="hint">Your certificate is already issued. Answer any of these, or skip.</p>
+  {part_a}
+  {part_b}
+  <div class="acts"><button type="submit" class="save">Save</button><a class="skip" href="{_esc(skip_href)}">Skip</a></div>
+</form>"""
+
+
+def _reflection_html(row: dict | None) -> str:
+    if not row:
+        return ""
+    out = ""
+    if row.get("reflection_learned"):
+        out += f'<b>What I learned</b><p>{_esc(str(row["reflection_learned"]))}</p>'
+    if row.get("reflection_change"):
+        out += f'<b>What I will do differently</b><p>{_esc(str(row["reflection_change"]))}</p>'
+    return f'<div class="refl">{out}</div>' if out else ""
+
+
+async def _save_step(completion: dict, member: dict, form) -> dict:
+    """Saves what was given in the step for one completed course. Feedback once per member
+    per course; the reflection once per member per course. Returns what was saved. Never
+    raises: a failure here must not touch the certificate."""
+    member_id, course_id = completion["member_id"], completion["course_id"]
+    clear = str(form.get("clear") or "").strip().lower()
+    useful = str(form.get("useful") or "").strip().lower()
+    clear = clear if clear in FEEDBACK_SCALE else ""
+    useful = useful if useful in FEEDBACK_SCALE else ""
+    comment = _clean_answer(form.get("comment"))
+    learned = _clean_answer(form.get("learned"))
+    change = _clean_answer(form.get("change"))
+    saved = {"feedback": False, "reflection": False, "email_sent": False}
+    state = _step_state(member_id, course_id)
+    if not state["live"]:
+        return saved
+
+    if (clear or useful or comment) and not state["feedback_given"]:
+        try:
+            supabase.table("course_feedback").insert({
+                "course_id": course_id,
+                "member_id": member_id,
+                "completion_id": completion["id"],
+                "clear": clear or None,
+                "useful": useful or None,
+                "comment": comment or None,
+            }).execute()
+            saved["feedback"] = True
+        except Exception as e:
+            print(f"Completion feedback: could not save feedback for {course_id} ({type(e).__name__}: {e})")
+
+    if (learned or change) and not state["reflection"]:
+        try:
+            done = supabase.table("completions").update({
+                "reflection_learned": learned or None,
+                "reflection_change": change or None,
+                "reflected_at": datetime.now(timezone.utc).isoformat(),
+            }).eq("id", completion["id"]).is_("reflected_at", "null").execute().data
+            saved["reflection"] = bool(done)
+        except Exception as e:
+            print(f"Completion feedback: could not save the reflection for {course_id} ({type(e).__name__}: {e})")
+        if saved["reflection"]:
+            cert = supabase.table("certificates").select("cert_number").eq(
+                "member_id", member_id).eq("course_id", course_id).execute().data or []
+            try:
+                await send_reflection_email(
+                    to_email=member.get("email") or "",
+                    to_name=member.get("name") or "there",
+                    course_title=str(COURSES.get(course_id, {}).get("title", course_id)),
+                    cert_number=str(cert[0].get("cert_number") or "") if cert else "",
+                    learned=learned,
+                    change=change,
+                )
+                saved["email_sent"] = True
+            except Exception as e:
+                print(f"Completion feedback: reflection saved but the email copy failed for {course_id} ({type(e).__name__}: {e})")
+    return saved
+
+
+def _step_thanks_page(saved: dict) -> HTMLResponse:
+    line = "Thank you. Your answers are saved." if (saved["feedback"] or saved["reflection"]) else "Nothing was saved."
+    return HTMLResponse(f"""<!DOCTYPE html>
+<html><head><link rel="preconnect" href="https://fonts.googleapis.com"><link href="https://fonts.googleapis.com/css2?family=Bebas+Neue&family=DM+Sans:opsz,wght@9..40,400;9..40,500;9..40,600;9..40,700&display=swap" rel="stylesheet"><title>Thank you | Meridian CPD</title>
+<meta name="viewport" content="width=device-width,initial-scale=1"></head>
+<body style="font-family: 'DM Sans', Arial, sans-serif;max-width:600px;margin:60px auto;padding:0 20px;color:#1f2a20">
+{_logo()}
+<p style="font-size:18px">{line}</p>
+<p><a style="color:#4d7c0f" href="{BASE_URL}/my-cpd/dashboard">My CPD dashboard</a></p>
+</body></html>""")
+
+
+@app.post("/complete/{token}/feedback", response_class=HTMLResponse)
+async def completion_feedback(token: str, request: Request):
+    """The step after the emailed completion link. The token is the one just used to
+    complete, so it only finds a completed record."""
+    form = await request.form()
+    res = supabase.table("completions").select("*, members(name, email)").eq(
+        "completion_token", token).not_.is_("completed_at", "null").execute()
+    if not res.data:
+        return HTMLResponse("<p>This link is not valid.</p>", status_code=404)
+    row = res.data[0]
+    saved = await _save_step(row, row.get("members") or {}, form)
+    if not (saved["feedback"] or saved["reflection"]):
+        return RedirectResponse(f"{BASE_URL}/my-cpd/dashboard", status_code=303)
+    return _step_thanks_page(saved)
 
 
 # ── Certificate verification ───────────────────────────────────────────────────
@@ -1786,6 +2557,100 @@ async def root_redirect():
     return RedirectResponse("/my-cpd", status_code=302)
 
 
+# ── Meta Conversions API: browser beacons ─────────────────────────────────────
+
+@app.post("/meta/event")
+async def meta_event(request: Request):
+    """consent.js posts each browser pixel event here with its eventID, and this sends the
+    same event from the server so Meta still counts it when the browser blocks the pixel.
+    Sends nothing without META_PIXEL_ID and META_CAPI_TOKEN, without the visitor's Accept
+    (mcpd_consent=yes), or for a request that is not from one of our pages. Always 204."""
+    done = Response(status_code=204)
+    if not meta_capi.server_enabled() or not meta_capi.consented(request) \
+            or not meta_capi.from_our_pages(request):
+        return done
+    ev = meta_capi.beacon_event(await request.body(), request)
+    if ev:
+        done.background = BackgroundTask(meta_capi.send, [ev])
+    return done
+
+
+# ── Free-course code watch ─────────────────────────────────────────────────────
+# The free course depends on one Stripe promotion code. If Stripe stops accepting it
+# (expired, deactivated, redemption limit reached), checkout just says "This code is
+# invalid" and nobody tells us: in November 2026 that went unseen for five days. /health
+# reports the code's state and the daily health report email flags it.
+FREE_CODE = os.environ.get("FREE_COURSE_CODE", "MERIDIAN10").strip()
+FREE_CODE_CHECK_SECONDS = 600
+_free_code_cache: dict = {"at": 0.0, "state": "unknown"}
+
+
+def _promo_code_state(code: str, now: float | None = None) -> str:
+    """'ok' if Stripe would accept this promotion code today, 'invalid' if not (with the
+    reason), 'unknown' if Stripe could not be asked."""
+    now = time.time() if now is None else now
+    try:
+        # No retries (free_code_state runs this in the background and waits at most a few
+        # seconds, because /health is Railway's healthcheck). The coupon (promotion.coupon
+        # on this API version) is expanded: otherwise Stripe sends only its id and the
+        # coupon's own expiry or limit is unseen.
+        found = stripe.PromotionCode.list(
+            code=code, limit=10, expand=["data.promotion.coupon"],
+            max_network_retries=0,
+        ).data
+    except Exception as e:
+        print(f"Could not check promotion code {code}: {e}")
+        return "unknown"
+    if not found:
+        return "invalid: no such code"
+    reasons = []
+    for pc in found:
+        if not _g(pc, "active", False):
+            reasons.append("inactive")
+            continue
+        if _g(pc, "expires_at") and _g(pc, "expires_at") <= now:
+            reasons.append("expired")
+            continue
+        if _g(pc, "max_redemptions") and _g(pc, "times_redeemed", 0) >= _g(pc, "max_redemptions"):
+            reasons.append("redemption limit reached")
+            continue
+        coupon = _g(pc, "coupon") or _g(_g(pc, "promotion", {}), "coupon")
+        if coupon and not isinstance(coupon, str) and not _g(coupon, "valid", True):
+            reasons.append("coupon no longer valid")
+            continue
+        return "ok"
+    return "invalid: " + ", ".join(sorted(set(reasons)))
+
+
+def _refresh_free_code() -> None:
+    try:
+        state = _promo_code_state(FREE_CODE)
+        _free_code_cache.update(state=state, at=time.time())
+        if state.startswith("invalid"):
+            print(f"ACTION NEEDED: the free-course code {FREE_CODE} is not accepted by Stripe "
+                  f"({state}). Fix it in Stripe > Product catalogue > Coupons.")
+    finally:
+        _free_code_lock.release()
+
+
+_free_code_lock = threading.Lock()
+
+
+def free_code_state(wait: float = 3.0) -> str:
+    """The cached state, refreshed in the background when older than ten minutes. Waits
+    up to `wait` seconds for a refresh, so /health is never held up by a slow Stripe."""
+    if time.time() - _free_code_cache["at"] >= FREE_CODE_CHECK_SECONDS and _free_code_lock.acquire(blocking=False):
+        try:
+            t = threading.Thread(target=_refresh_free_code, daemon=True)
+            t.start()
+        except Exception as e:
+            _free_code_lock.release()
+            print(f"Could not start the free-code check: {e}")
+        else:
+            t.join(wait)
+    return _free_code_cache["state"]
+
+
 @app.get("/health")
 def health():
     # Re-read the catalogue and the withdrawn list on the same ten-minute cycle as the
@@ -1797,6 +2662,9 @@ def health():
         "courses": len(listed),
         "available": len([k for k in listed if is_available(k)]),
         "under_review": len([k for k in listed if k in UNDER_REVIEW]),
+        "free_code": free_code_state(),
+        # Whether the Field Work series can be bought; the daily report flags "missing".
+        "series_price": "set" if os.environ.get("STRIPE_PRICE_SERIES", "").strip() else "missing",
     }
 
 
@@ -1868,7 +2736,7 @@ p{{color:#5C6B5D;line-height:1.6;font-size:15px}}
   <a class="logo" href="https://meridiancpd.co.uk">MERIDIAN <span>CPD</span></a>
   <h2>You have been unsubscribed.</h2>
   <p>We have removed <strong>{email}</strong> from all future Meridian CPD marketing emails.<br>
-  You will not hear from us again.</p>
+  We will still send your certificates and login links.</p>
   <p style="margin-top:24px;font-size:13px;color:#8A9E8B">
   Changed your mind? Email <a href="mailto:hello@meridiancpd.co.uk" style="color:#4d7c0f">hello@meridiancpd.co.uk</a>
   and we will reinstate you.</p>
@@ -2179,8 +3047,21 @@ def _login_member(member_id: str):
     return res.data[0] if res.data else None
 
 
+def _record_signin(email: str) -> None:
+    """One row in member_signins per sign-in, for the daily report's "My CPD sign-ins".
+    Never stops a sign-in: before migrations/2026-11-10_member_signins.sql is run the
+    insert fails and is only logged."""
+    try:
+        found = supabase.table("members").select("id").eq("email", email).execute().data or []
+        if found:
+            supabase.table("member_signins").insert({"member_id": found[0]["id"]}).execute()
+    except Exception as e:
+        print(f"Sign-in not counted: {type(e).__name__}: {str(e)[:120]}")
+
+
 def _signed_in(email: str) -> RedirectResponse:
     # Stay signed in on this device: a SESSION_DAYS cookie, signed, HTTP-only, secure.
+    _record_signin(email)
     session_token = _make_session_token(email)
     response = RedirectResponse("/my-cpd/dashboard", status_code=302)
     response.set_cookie("session_token", session_token, max_age=86400 * SESSION_DAYS,
@@ -2243,6 +3124,8 @@ async def dashboard_logout():
 #   /my-cpd/course/{course_id}/complete   POST: completion inside the app (same code path as /complete)
 #   /my-cpd/certificates                  every certificate earned, hours by calendar year
 #   /my-cpd/certificates/{number}.pdf     the member's own certificate as a PDF
+#   /my-cpd/certificates/record.pdf       the member's CPD record for one year (?year=YYYY)
+#   /my-cpd/marks/add, /my-cpd/marks/remove  POST: favourites and read later
 # The emailed completion link (/complete/{token}) still works for anyone who does not sign in.
 
 SESSION_DAYS = 90  # stay signed in on the member's device
@@ -2307,6 +3190,22 @@ def _short(course_id: str) -> str:
     return member_ui.short_title(str(COURSES.get(course_id, {}).get("title", course_id)))
 
 
+def one_per_course(certs: list) -> list:
+    """The member's certificates with one per course: where a course has more than one
+    (issued before the database enforced one per member per course), the earliest stands
+    and the others are left out of My certificates, the hours tally and the CPD record so
+    hours are never counted twice. Nothing is deleted and /verify still answers for every
+    number. Order of the input is kept."""
+    first: dict = {}
+    for c in certs:
+        key = c.get("course_id")
+        held = first.get(key)
+        if held is None or str(c.get("issued_at") or "") < str(held.get("issued_at") or ""):
+            first[key] = c
+    keep = {id(c) for c in first.values()}
+    return [c for c in certs if id(c) in keep]
+
+
 def _member_state(email: str) -> dict | None:
     """Everything the member pages need about one signed-in member, read once."""
     member_res = supabase.table("members").select("*").eq("email", email).execute()
@@ -2325,7 +3224,8 @@ def _member_state(email: str) -> dict | None:
     completed = {c["course_id"]: c for c in completions if c.get("completed_at")}
     pending = {c["course_id"]: c["completion_token"] for c in completions if not c.get("completed_at")}
     opened = {c["course_id"]: c["downloaded_at"] for c in completions if c.get("downloaded_at")}
-    certs = supabase.table("certificates").select("*").eq("member_id", member_id).order("issued_at", desc=True).execute().data or []
+    certs = one_per_course(supabase.table("certificates").select("*").eq(
+        "member_id", member_id).order("issued_at", desc=True).execute().data or [])
     cert_by_course = {}
     for cert in certs:
         cert_by_course.setdefault(cert.get("course_id"), cert)
@@ -2341,12 +3241,78 @@ def _member_state(email: str) -> dict | None:
         library = {k: COURSES[k] for k in COURSES if k in keep and k != "SUBSCRIPTION"}
 
     return {
+        "marks": _member_marks(member_id),
         "member": member, "member_id": member_id, "email": email,
         "name": member.get("name") or email.split("@")[0].title(),
         "is_sub": is_sub, "sub_ended": sub_ended, "purchased": purchased_ids,
         "completions": completions, "completed": completed, "pending": pending, "opened": opened,
         "certs": certs, "cert_by_course": cert_by_course, "library": library,
     }
+
+
+# ── Favourites and read later ──────────────────────────────────────────────────
+# One row per member, course and kind in member_marks (migrations/2026-11-08_platform_phase_2.sql).
+# Until that table exists the reads fail quietly and the buttons are not shown.
+MARK_KINDS = {"favourite": "Favourites", "read_later": "Read later"}
+
+
+def _member_marks(member_id: str) -> dict | None:
+    """{kind: [course ids, newest first]} for one member, or None if the table is not there."""
+    try:
+        rows = supabase.table("member_marks").select("course_id, kind, created_at").eq(
+            "member_id", member_id).order("created_at", desc=True).execute().data or []
+    except Exception as e:
+        print(f"member_marks not readable (run migrations/2026-11-08_platform_phase_2.sql?): {e}")
+        return None
+    marks = {k: [] for k in MARK_KINDS}
+    for r in rows:
+        if r.get("kind") in marks and r.get("course_id") not in marks[r["kind"]]:
+            marks[r["kind"]].append(r.get("course_id"))
+    return marks
+
+
+@app.post("/my-cpd/marks/{action}")
+async def member_mark(action: str, request: Request):
+    """Add or remove a favourite or read-later mark for the signed-in member. The member
+    is always the one in the session; a member id in the form is ignored. Answers JSON to
+    the page's script and a redirect back to the dashboard without it."""
+    wants_json = "application/json" in request.headers.get("accept", "")
+    def answer(status: int, ok: bool, on: bool = False):
+        if wants_json:
+            return JSONResponse({"ok": ok, "on": on}, status_code=status)
+        if status in (401,):
+            return RedirectResponse("/my-cpd", status_code=302)
+        if not ok:
+            raise HTTPException(status_code=status, detail="Could not save that")
+        return RedirectResponse("/my-cpd/dashboard", status_code=303)
+    email = _signed_in_email(request)
+    member = _member_by_email(email) if email else None
+    if not member:
+        return answer(401, False)
+    form = await request.form()
+    course_id, kind = str(form.get("course_id") or ""), str(form.get("kind") or "")
+    if action not in ("add", "remove") or kind not in MARK_KINDS:
+        return answer(400, False)
+    if course_id not in COURSES or course_id == "SUBSCRIPTION":
+        return answer(404, False)
+    try:
+        table = supabase.table("member_marks")
+        if action == "add":
+            have = table.select("id").eq("member_id", member["id"]).eq("course_id", course_id).eq("kind", kind).execute().data
+            if not have:
+                try:
+                    supabase.table("member_marks").insert({"member_id": member["id"], "course_id": course_id, "kind": kind}).execute()
+                except Exception as e:
+                    # A second request for the same mark (a double click) lost the race to the
+                    # unique index: the mark is there, which is what was asked for.
+                    if "23505" not in str(e) and "duplicate key" not in str(e).lower():
+                        raise
+        else:
+            table.delete().eq("member_id", member["id"]).eq("course_id", course_id).eq("kind", kind).execute()
+    except Exception as e:
+        print(f"member_marks not writable (run migrations/2026-11-08_platform_phase_2.sql?): {e}")
+        return answer(503, False)
+    return answer(200, True, action == "add")
 
 
 def _course_status(st: dict, course_id: str) -> str:
@@ -2377,34 +3343,72 @@ def _download_links(course_id: str) -> str:
     return f'<a href="/download/{course_id}">Download PDF</a>'
 
 
+def _tags(course_id: str) -> list[str]:
+    return member_ui.course_tags(COURSES.get(course_id, {}), _course_text(course_id))
+
+
+def _search_text(*parts) -> str:
+    return _esc(" ".join(str(p or "") for p in parts).lower())
+
+
+def _mark_buttons(st: dict, course_id: str) -> str:
+    """Add to favourites and Read later, as small forms the page's script sends with fetch.
+    Nothing is shown when the marks table is not there."""
+    marks = st.get("marks")
+    if marks is None:
+        return ""
+    out = ""
+    for kind, icon, off_label, on_label in (("favourite", "heart", "Add to favourites", "In favourites"),
+                                            ("read_later", "later", "Read later", "In read later")):
+        on = course_id in marks.get(kind, [])
+        label = on_label if on else off_label
+        out += (f'<form class="mark" method="post" action="/my-cpd/marks/{"remove" if on else "add"}" data-course="{course_id}" data-kind="{kind}">'
+                f'<input type="hidden" name="course_id" value="{course_id}"><input type="hidden" name="kind" value="{kind}">'
+                f'<button type="submit" class="icon-btn{" on" if on else ""}" aria-pressed="{"true" if on else "false"}" '
+                f'aria-label="{label}" title="{label}" data-off="{off_label}" data-on="{on_label}">{member_ui.ICON[icon]}</button></form>')
+    return out
+
+
 def _course_card(st: dict, course_id: str) -> str:
+    """One poster card: cover, title, one-line statement, hours and where, certificate
+    status, the primary action (Watch now for a deck, Read now for notes), Info, Add to
+    favourites, Read later, and the Download links."""
     course = COURSES.get(course_id, {})
+    text = _course_text(course_id)
     status = _course_status(st, course_id)
+    held = course_id in st["library"]
     sid, s = _series_of(course_id)
     meta = [member_ui.hours_label(course.get("cpd_hours", 0))]
     if _where_label(course_id):
         meta.append(_where_label(course_id))
     if s:
         meta.append(_series_label(course_id))
-    pills = _STATUS_PILL[status]
+    pills = _STATUS_PILL[status] if held or status == "done" else '<span class="status none">Not in your library</span>'
     if status != "held" and course_id in UNDER_REVIEW:
         pills += " " + _STATUS_PILL["held"]
+    files = ""
     if course_id in UNDER_REVIEW:
-        acts = ""
-    elif status == "done":
-        acts = (f'<div class="acts"><a class="btn btn-s btn-sm" href="/my-cpd/course/{course_id}">View certificate</a></div>'
-                f'<div class="files">{_download_links(course_id)}</div>')
+        primary = ""
+        info = f"/my-cpd/course/{course_id}" if held else f"{SITE_URL}/courses.html?open={quote(course_id)}"
+    elif held:
+        primary = (f'<a class="btn btn-p btn-sm" href="/download/{course_id}" target="_blank" rel="noopener">'
+                   f'{"Watch now" if _is_deck(course_id) else "Read now"}</a>')
+        info = f"/my-cpd/course/{course_id}"
+        files = _download_links(course_id)
+        if status == "done":
+            files += f'<a href="/my-cpd/course/{course_id}">Certificate</a>'
     else:
-        label = "Continue" if status == "prog" else "Open"
-        acts = (f'<div class="acts"><a class="btn btn-p btn-sm" href="/my-cpd/course/{course_id}">{label}</a></div>'
-                f'<div class="files">{_download_links(course_id)}</div>')
-    return f"""<div class="card">
+        primary = f'<a class="btn btn-s btn-sm main" href="{SITE_URL}/courses.html?open={quote(course_id)}">See the course</a>'
+        info = f"{SITE_URL}/courses.html?open={quote(course_id)}"
+    return f"""<div class="card" data-course="{course_id}" data-tags="{' '.join(_tags(course_id))}" data-q="{_search_text(course.get('title'), text.get('desc'), course_id, _where_label(course_id), s['title'] if s else '')}">
   <div class="cover">{_poster(course_id)}</div>
   <div class="body">
     <div class="title">{_esc(str(course.get('title', course_id)))}</div>
+    <div class="stmt">{_esc(member_ui.statement(text.get('desc', '')))}</div>
     <div class="meta">{'<span class="dot"></span>'.join(_esc(m) for m in meta)}</div>
     <div class="meta">{pills}</div>
-    {acts}
+    <div class="acts">{primary}<a class="btn btn-s btn-sm" href="{info}">Info</a>{_mark_buttons(st, course_id)}</div>
+    {f'<div class="files">{files}</div>' if files else ''}
   </div></div>"""
 
 
@@ -2439,6 +3443,7 @@ def _series_card(st: dict, series_id: str) -> str:
   <div class="cover">{member_ui.series_poster(s['title'])}</div>
   <div class="body">
     <div class="title">{_esc(s['title'])}</div>
+    <div class="stmt">{_esc(member_ui.statement(SERIES_INTRO.get(series_id, '')))}</div>
     <ul class="series-parts">{items}</ul>
     <div class="meta">{_esc(member_ui.hours_label(hours))}<span class="dot"></span>{_esc(where)}<span class="dot"></span>A certificate for each part</div>
     {bottom}
@@ -2473,14 +3478,46 @@ def _series_order(st: dict) -> list[str]:
     return sorted(SERIES, key=score)
 
 
-def _continue_course(st: dict) -> str:
-    """The course to put in the hero: the one opened most recently and not finished, else
-    the first unfinished course in the library."""
-    open_unfinished = [cid for cid in st["library"] if _course_status(st, cid) == "prog"]
-    if open_unfinished:
-        return max(open_unfinished, key=lambda cid: str(st["opened"].get(cid) or ""))
-    unfinished = [cid for cid in st["library"] if _course_status(st, cid) == "none"]
-    return unfinished[0] if unfinished else ""
+def _series_hero(st: dict, sid: str) -> str:
+    """The dashboard hero for one series, with the member's progress through it; '' for no series."""
+    if sid not in SERIES:
+        return ""
+    s = SERIES[sid]
+    parts = s["courses"]
+    n = len(parts)
+    done, held = _series_progress(st, sid)
+    hours = sum(float(COURSES[cid].get("cpd_hours", 0)) for cid in parts)
+    items = "".join(f"<li>Part {COURSES[cid].get('part', i + 1)}: {_esc(_short(cid))}</li>" for i, cid in enumerate(parts))
+    if held:
+        nxt = next((cid for cid in parts if cid in st["library"] and _course_status(st, cid) != "done"), "")
+        if nxt:
+            label = f"{'Continue' if nxt in st['opened'] else 'Start'} Part {COURSES[nxt].get('part')}"
+            first = f'<a class="btn btn-p" href="/my-cpd/course/{nxt}">{label}</a>'
+        else:
+            first = f'<a class="btn btn-p" href="/my-cpd/series/{sid}">View series</a>'
+        progress = (f'<div class="progress"><div class="bar"><div class="fill" style="width:{done / n * 100:.0f}%"></div></div>'
+                    f'<div class="lbl">{done} of {n} parts complete · {_n(done, "certificate")} issued</div></div>')
+    else:
+        first = f'<a class="btn btn-p" href="{SITE_URL}/courses.html#seriesGrid">Buy the series, £39.99</a>'
+        progress = ""
+    hero = f"""<section class="hero series-hero"><div>
+    <div class="kicker">New series</div>
+    <h1>{_esc(s['title'])}</h1>
+    <div class="sub">{_esc(member_ui.hours_label(hours))} · {_esc(_where_label(parts[0]))} · A certificate for each part</div>
+    <ul class="parts">{items}</ul>{progress}
+    <div class="actions">{first}<a class="btn btn-s" href="/my-cpd/series/{sid}">Series info</a></div>
+  </div><div class="poster">{member_ui.series_poster(s['title'])}</div></section>"""
+    return hero
+
+
+def _newest_series() -> str:
+    """The series whose parts were published last (ties go to the one defined last), or ''
+    when no series is complete in the catalogue."""
+    def key(item):
+        i, sid = item
+        pubs = [str(COURSES[cid].get("published") or "") for cid in SERIES[sid]["courses"] if cid in COURSES]
+        return (max(pubs or [""]), min(pubs or [""]), i)
+    return max(enumerate(x for x in SERIES if series_courses(x)), key=key, default=(0, ""))[1]
 
 
 @app.get("/my-cpd/dashboard", response_class=HTMLResponse)
@@ -2504,45 +3541,44 @@ async def subscriber_dashboard(request: Request):
     year = datetime.now(timezone.utc).year
     hours_year, certs_year = _year_tally(st["certs"], year)
 
-    # Hero: continue where you left off
-    cont = _continue_course(st)
-    if cont:
-        sid, s = _series_of(cont)
-        c = COURSES[cont]
-        if s:
-            done, _held = _series_progress(st, sid)
-            n = len(s["courses"])
-            title, sub = s["title"], f"Part {c.get('part')} of {n} · {_esc(_short(cont))}. {member_ui.hours_label(c['cpd_hours'])}, {_where_label(cont)}."
-            progress = (f'<div class="progress"><div class="bar"><div class="fill" style="width:{done / n * 100:.0f}%"></div></div>'
-                        f'<div class="lbl">{done} of {n} parts complete · {_n(done, "certificate")} issued</div></div>')
-            second = f'<a class="btn btn-s" href="/my-cpd/series/{sid}">Series info</a>'
-            label = f"Continue Part {c.get('part')}" if cont in st["opened"] else f"Open Part {c.get('part')}"
-        else:
-            title, sub = str(c["title"]), f"{member_ui.hours_label(c['cpd_hours'])}, {_where_label(cont)}."
-            progress, second = "", ""
-            label = "Continue" if cont in st["opened"] else "Open the course"
-        hero = f"""<section class="hero"><div>
-    <div class="kicker">{'Continue where you left off' if cont in st['opened'] else 'Start here'}</div>
-    <h1>{_esc(title)}</h1><div class="sub">{sub}</div>{progress}
-    <div class="actions"><a class="btn btn-p" href="/my-cpd/course/{cont}">{label}</a>{second}</div>
-  </div><div class="poster">{_poster(cont)}</div></section>"""
-    elif st["library"]:
-        hero = f"""<section class="hero"><div><div class="kicker">All caught up</div><h1>Every course in your library is complete</h1>
-    <div class="sub">Your certificates are in My certificates. New courses appear here as they are released.</div>
-    <div class="actions"><a class="btn btn-p" href="/my-cpd/certificates">My certificates</a><a class="btn btn-s" href="{SITE_URL}/courses.html">Browse all courses</a></div></div></section>"""
-    else:
-        hero = f"""<section class="hero"><div><div class="kicker">Welcome</div><h1>No courses yet</h1>
-    <div class="sub">When you buy a course or a series it appears here, ready to open.</div>
-    <div class="actions"><a class="btn btn-p" href="{SITE_URL}/courses.html">Browse all courses</a></div></div></section>"""
+    # Hero: the newest Field Work series, with the member's own progress through it.
+    hero = _series_hero(st, _newest_series())
 
-    # Rows: every course in the library appears in exactly one of these.
-    done_ids = [cid for cid in st["library"] if _course_status(st, cid) == "done"]
-    cont_ids = [cid for cid in st["library"] if _course_status(st, cid) == "prog"]
-    rest = [cid for cid in st["library"] if cid not in done_ids and cid not in cont_ids]
-    field_work = [cid for cid in rest if COURSES[cid].get("series")]
-    others = [cid for cid in rest if not COURSES[cid].get("series")]
-    series_ids = [sid for sid in _series_order(st) if is_sub or _series_progress(st, sid)[1]]
-    done_ids.sort(key=lambda cid: str((st["cert_by_course"].get(cid) or {}).get("issued_at") or st["completed"].get(cid, {}).get("completed_at") or ""), reverse=True)
+    # Rows, built from the member's own data and the course tags. A course can sit in more
+    # than one row; the search and the topic chips work over one flat list of every course.
+    catalogue = [cid for cid in COURSES if cid != "SUBSCRIPTION" and (cid in st["library"] or is_available(cid))]
+    tags = {cid: _tags(cid) for cid in catalogue}
+    held_first = lambda ids: sorted(ids, key=lambda cid: cid not in st["library"])
+    cont_ids = sorted((cid for cid in catalogue if cid in st["library"] and _course_status(st, cid) == "prog"),
+                      key=lambda cid: str(st["opened"].get(cid) or ""), reverse=True)
+    done_ids = sorted((cid for cid in catalogue if _course_status(st, cid) == "done"),
+                      key=lambda cid: str((st["cert_by_course"].get(cid) or {}).get("issued_at")
+                                          or st["completed"].get(cid, {}).get("completed_at") or ""), reverse=True)
+    marks = st.get("marks") or {}
+    series_ids = [x for x in _series_order(st) if is_sub or _series_progress(st, x)[1]]
+    other_series = [x for x in SERIES if x not in series_ids and series_courses(x)]
+    new_ids = sorted((cid for cid in catalogue if "new" in tags[cid]), key=lambda cid: str(COURSES[cid].get("published")), reverse=True)
+    card = lambda cid: _course_card(st, cid)
+    rows = [
+        _row("Continue where you left off", [card(cid) for cid in cont_ids]),
+        _row("Your series", [_series_card(st, x) for x in series_ids], "All series", "/my-cpd/series"),
+        _row("Favourites", [card(cid) for cid in marks.get("favourite", []) if cid in tags]),
+        _row("Read later", [card(cid) for cid in marks.get("read_later", []) if cid in tags]),
+        _row("New", [card(cid) for cid in held_first(new_ids)]),
+    ]
+    for tag, label in member_ui.TOPICS:
+        extra = [_series_card(st, x) for x in other_series] if tag == "field-work" else []
+        rows.append(_row(label, extra + [card(cid) for cid in held_first([c for c in catalogue if tag in tags[c]])]))
+    rows.append(_row("Completed", [card(cid) for cid in done_ids], "My certificates", "/my-cpd/certificates"))
+    chips = '<button type="button" class="chip on" data-tag="">All</button>' + "".join(
+        f'<button type="button" class="chip" data-tag="{tag}">{_esc(label)}</button>'
+        for tag, label in member_ui.TOPICS if any(tag in t for t in tags.values()))
+    finder = f"""<div class="finder">
+    <label class="search">{member_ui.ICON['search']}<input id="q" type="search" placeholder="Search courses" aria-label="Search courses" autocomplete="off"></label>
+    <div class="chips" role="group" aria-label="Topics">{chips}</div></div>"""
+    results = (f'<section class="results" aria-live="polite"><div class="row-head"><h2>Results</h2></div>'
+               f'<div class="rail">{"".join(card(cid) for cid in held_first(catalogue))}</div>'
+               f'<p class="empty" id="noMatch" hidden>Nothing matches that search.</p></section>')
 
     # Upsell banner — shown only to single-course buyers
     upsell_html = ""
@@ -2585,14 +3621,12 @@ async def subscriber_dashboard(request: Request):
     <div><div class="num">{certs_year}</div><div class="lab">certificates of completion</div></div>
     <div class="note">This counts what you completed here. Check your own scheme's CPD rules for what you need in a year.</div>
     <a class="btn btn-s btn-sm" href="/my-cpd/certificates">My certificates</a>
+    <a class="btn btn-s btn-sm record-btn" href="/my-cpd/certificates/record.pdf?year={year}">Download CPD record (PDF)</a>
   </div>
   {upsell_html}
-  {_row('Continue where you left off', [_course_card(st, cid) for cid in cont_ids])}
-  {_row('Your series', [_series_card(st, sid) for sid in series_ids], 'All series', '/my-cpd/series')}
-  {_row('Field Work', [_course_card(st, cid) for cid in field_work])}
-  {_row('Your courses' if not is_sub else 'Library', [_course_card(st, cid) for cid in others])}
-  {_row('Completed', [_course_card(st, cid) for cid in done_ids], 'My certificates', '/my-cpd/certificates')}
-</main>"""
+  {finder}
+  <div class="rows" id="rows">{"".join(rows)}{results}</div>
+</main>""" + member_ui.LIBRARY_JS
     return HTMLResponse(member_ui.page("My CPD", body))
 
 
@@ -2610,7 +3644,7 @@ async def member_series_index(request: Request):
   <p class="muted" style="max-width:640px;margin-bottom:24px">Three courses on one subject. Each part has its own certificate of completion as you finish it.</p>
   <div class="rail" style="flex-wrap:wrap">{cards}</div>
 </main>"""
-    return HTMLResponse(member_ui.page("Series", body))
+    return HTMLResponse(member_ui.page("Series", body, provider_line=False))
 
 
 @app.get("/my-cpd/series/{series_id}", response_class=HTMLResponse)
@@ -2686,7 +3720,7 @@ async def member_series_page(series_id: str, request: Request):
     <a class="btn btn-s btn-sm" href="/my-cpd/certificates">Open My certificates</a>
   </div>
 </main>"""
-    return HTMLResponse(member_ui.page(s["title"], body))
+    return HTMLResponse(member_ui.page(s["title"], body, provider_line=False))
 
 
 def _not_in_library_page(course_id: str, name: str) -> HTMLResponse:
@@ -2696,7 +3730,7 @@ def _not_in_library_page(course_id: str, name: str) -> HTMLResponse:
   <p class="muted" style="max-width:560px">Buy it on the courses page and it appears here, ready to open.</p>
   <div style="display:flex;gap:12px;margin-top:18px"><a class="btn btn-p" href="{SITE_URL}/courses.html?open={quote(course_id)}">See the course</a>
   <a class="btn btn-s" href="/my-cpd/dashboard">Back to My CPD</a></div></main>"""
-    return HTMLResponse(member_ui.page("Not in your library", body), status_code=404)
+    return HTMLResponse(member_ui.page("Not in your library", body, provider_line=False), status_code=404)
 
 
 def _course_page(st: dict, course_id: str, notice: str = "", email_failed: bool = False, status_code: int = 200) -> HTMLResponse:
@@ -2708,6 +3742,7 @@ def _course_page(st: dict, course_id: str, notice: str = "", email_failed: bool 
     cert = st["cert_by_course"].get(course_id)
     opened = course_id in st["opened"]
     deck = _is_deck(course_id)
+    step_html = ""
 
     if deck:
         materials = (f'<a class="material" href="/download/{course_id}">{member_ui.ICON["deck"]}<div><b>Open the slide deck</b><span>For the site visit</span></div></a>'
@@ -2747,6 +3782,13 @@ def _course_page(st: dict, course_id: str, notice: str = "", email_failed: bool 
     {next_btn}
   </div></aside>"""
         fact_status = "Certificate issued"
+        step_st = _step_state(st["member_id"], course_id)
+        if step_st["live"]:
+            step_html = _step_form(f"/my-cpd/course/{course_id}/feedback", f"/my-cpd/course/{course_id}",
+                                   ask_feedback=not step_st["feedback_given"], ask_reflection=not step_st["reflection"])
+            mine = _reflection_html(step_st["reflection"])
+            if mine:
+                step_html = f'{_STEP_CSS}<div class="panel" style="margin-top:28px"><h2>Your reflection</h2>{mine}</div>' + step_html
     elif course_id in UNDER_REVIEW:
         panel = ('<aside class="complete"><div class="kicker" style="color:#4d7c0f">Certificate of completion</div><h2>Course being updated</h2>'
                  '<p class="small">This course is being updated. It opens again when the new edition is published.</p></aside>')
@@ -2799,8 +3841,8 @@ def _course_page(st: dict, course_id: str, notice: str = "", email_failed: bool 
     <div class="panel"><h2>What you will be able to do</h2><ul>{objectives}</ul></div>
   </div>
   {panel}
-</div></main>"""
-    return HTMLResponse(member_ui.page(str(c["title"]), body), status_code=status_code)
+</div>{step_html}</main>"""
+    return HTMLResponse(member_ui.page(str(c["title"]), body, provider_line=False), status_code=status_code)
 
 
 @app.get("/my-cpd/course/{course_id}", response_class=HTMLResponse)
@@ -2821,7 +3863,8 @@ async def member_course_page(course_id: str, request: Request):
         if token:
             st["pending"][course_id] = token
     q = request.query_params
-    notice = "Your certificate has been issued." if q.get("issued") == "1" else ""
+    notice = ("Your certificate has been issued." if q.get("issued") == "1" else
+              "Thank you. Your answers are saved." if q.get("saved") == "1" else "")
     return _course_page(st, course_id, notice=notice, email_failed=q.get("sent") == "0")
 
 
@@ -2858,6 +3901,25 @@ async def member_course_complete(course_id: str, request: Request):
                             status_code=303)
 
 
+
+@app.post("/my-cpd/course/{course_id}/feedback")
+async def member_course_feedback(course_id: str, request: Request):
+    """The optional step inside the app, for a course the member has completed."""
+    email = _signed_in_email(request)
+    member = _member_by_email(email) if email else None
+    if not member:
+        return RedirectResponse("/my-cpd", status_code=302)
+    if course_id not in COURSES or course_id == "SUBSCRIPTION":
+        raise HTTPException(status_code=404, detail="Course not found")
+    rows = supabase.table("completions").select("*").eq("member_id", member["id"]).eq(
+        "course_id", course_id).not_.is_("completed_at", "null").execute().data or []
+    if not rows:
+        return RedirectResponse(f"/my-cpd/course/{course_id}", status_code=303)
+    rows.sort(key=lambda r: str(r.get("completed_at") or ""))
+    saved = await _save_step(rows[0], member, await request.form())
+    ok = saved["feedback"] or saved["reflection"]
+    return RedirectResponse(f"/my-cpd/course/{course_id}" + ("?saved=1" if ok else ""), status_code=303)
+
 @app.get("/my-cpd/certificates", response_class=HTMLResponse)
 async def member_certificates(request: Request):
     email = _signed_in_email(request)
@@ -2873,15 +3935,18 @@ async def member_certificates(request: Request):
     shown = certs if chosen == "all" else [c for c in certs if str(c.get("issued_at") or "")[:4] == chosen]
     hours = sum(float(c.get("cpd_hours") or 0) for c in shown)
 
+    reflections = _reflections_by_course(st["member_id"])
     rows = ""
     for cert in shown:
         cid = str(cert.get("course_id") or "")
         number = str(cert.get("cert_number") or "")
         sid, s = _series_of(cid)
         part = f' · {_esc(s["title"])}, Part {COURSES[cid].get("part")}' if s else ""
+        mine = _reflection_html(reflections.get(cid))
+        refl = f'<details style="margin-top:6px"><summary class="muted" style="font-size:12px;cursor:pointer">Your reflection</summary>{mine}</details>' if mine else ""
         rows += f"""<tr>
   <td><div class="t"><div class="thumb">{_poster(cid)}</div><div><b style="font-size:14px">{_esc(str(cert.get('course_title') or ''))}</b>
-    <div class="muted" style="font-size:12px">{_esc(cid)}{part}</div></div></div></td>
+    <div class="muted" style="font-size:12px">{_esc(cid)}{part}</div>{refl}</div></div></td>
   <td style="white-space:nowrap">{_esc(member_ui.fmt_date(cert.get('issued_at')))}</td>
   <td style="white-space:nowrap">{_esc(member_ui.hours_label(cert.get('cpd_hours') or 0))}</td>
   <td><span class="certno">{_esc(number)}</span></td>
@@ -2904,11 +3969,38 @@ async def member_certificates(request: Request):
   <form class="toolbar" method="get" action="/my-cpd/certificates">
     <label class="muted" style="font-size:13px">Year <select class="select" name="year" onchange="this.form.submit()">{options}</select></label>
     <noscript><button class="btn btn-s btn-sm" type="submit">Show</button></noscript>
+    <a class="btn btn-p btn-sm record-btn" href="/my-cpd/certificates/record.pdf?year={this_year if chosen == "all" else chosen}">Download CPD record (PDF)</a>
   </form>
   <table class="cert-table"><thead><tr><th>Course</th><th>Completed</th><th>CPD hours</th><th>Certificate number</th><th></th></tr></thead>
   <tbody>{rows}</tbody></table>
-</main>"""
-    return HTMLResponse(member_ui.page("My certificates", body))
+</main>{_STEP_CSS if reflections else ""}"""
+    return HTMLResponse(member_ui.page("My certificates", body, provider_line=False))
+
+
+@app.get("/my-cpd/certificates/record.pdf")
+async def member_cpd_record(request: Request):
+    """The signed-in member's CPD record for one calendar year (?year=YYYY, default this
+    year) as a PDF: only their own certificates, read by the member id from the session.
+    Declared before /my-cpd/certificates/{number}.pdf so 'record' is never read as a number."""
+    email = _signed_in_email(request)
+    member = _member_by_email(email) if email else None
+    if not member:
+        return RedirectResponse("/my-cpd", status_code=302)
+    this_year = datetime.now(timezone.utc).year
+    try:
+        year = int(request.query_params.get("year") or this_year)
+        if not 2000 <= year <= this_year + 1:
+            raise ValueError
+    except ValueError:
+        year = this_year
+    certs = supabase.table("certificates").select("*").eq("member_id", member["id"]).execute().data or []
+    certs = [c for c in one_per_course(certs)
+             if c.get("member_id") == member["id"] and str(c.get("issued_at") or "")[:4] == str(year)]
+    latest = max(certs, key=lambda c: str(c.get("issued_at") or ""), default={})
+    name = str(latest.get("member_name") or member.get("name") or email.split("@")[0].title())
+    pdf = generate_cpd_record(name, year, certs)
+    return Response(content=pdf, media_type="application/pdf",
+                    headers={"Content-Disposition": f'attachment; filename="Meridian-CPD-record-{year}.pdf"'})
 
 
 @app.get("/my-cpd/certificates/{cert_number}.pdf")
@@ -3523,6 +4615,10 @@ async def admin_fix_email(member_id: str, request: Request, credentials=Depends(
         return _admin_fix_email_form(member, purchases, "That is already their address.", 400)
 
     customer_id = member.get("stripe_customer_id") or ""
+    try:
+        _carry_refusal(old_email, new_email)
+    except Exception as e:
+        print(f"ACTION NEEDED: could not carry the email choice of member {member_id} to the new address: {e}")
     holder = move_orders(member, purchases, new_email, rename_ok=True, customer_id=customer_id)
     _update_stripe_email(customer_id, new_email)
     if member.get("plan") == "subscription":
@@ -4054,7 +5150,7 @@ def _followup_page(notice: str = "") -> HTMLResponse:
       <h2>Free-course follow-up {badge}</h2>
       <p class="note">For people who took a free course and have paid nothing: a nudge to finish it
       ({followup.NUDGE_AFTER_DAYS} days on, only if unfinished), what's next ({followup.NEXT_AFTER_COMPLETION_DAYS} days
-      after finishing), the 1 January price rise (1 to 23 December), then at most one a month. Each step once per person;
+      after finishing), the 1 January price rise (1 to 31 December), then at most one a month. Each step once per person;
       at least {followup.min_gap_days()} days between emails; at most {followup.max_emails()} per person; up to
       {followup.daily_limit()} a day, weekdays {followup.SEND_FROM[0]:02d}:00 to {followup.SEND_UNTIL[0]:02d}:00 UK.
       Stops for anyone who buys, unsubscribes, bounces, complains, is on the do-not-email list or said no to marketing.
@@ -4220,8 +5316,8 @@ async def admin_system(credentials=Depends(_check_admin)):
         ("STRIPE_WEBHOOK_SECRET", "Stripe webhook signing secret", True, ""),
         ("STRIPE_PRICE_SINGLE", "Stripe price, single course", True, ""),
         ("STRIPE_PRICE_SUBSCRIPTION", "Stripe price, annual subscription", True, ""),
-        ("STRIPE_PRICE_SERIES", "Stripe price, Field Work series (£39.99, three courses)", False,
-         "Needed before a series goes on sale: without it a series purchase is not recognised and nothing is sent."),
+        ("STRIPE_PRICE_SERIES", "Stripe price, Field Work series (£39.99, three courses)", True,
+         "The series is on sale: without it a series purchase is not recognised and nothing is sent."),
         ("RESEND_API_KEY", "Resend (sends course and certificate emails)", True, ""),
         ("SUPABASE_URL", "Supabase project", True, ""),
         ("SUPABASE_SERVICE_ROLE_KEY", "Supabase service key", True, ""),
@@ -4231,6 +5327,10 @@ async def admin_system(credentials=Depends(_check_admin)):
         ("UNSUBSCRIBE_SECRET", "Unsubscribe links", True,
          "If not set, unsubscribe links in emails cannot be verified."),
         ("APP_URL", "This app's public address", False, "Defaults to app.meridiancpd.co.uk."),
+        ("CHECKOUT_SESSIONS", "Buy links that name the course on Stripe's page", False,
+         "Optional. off (default) or on. On: /buy/<course or series id> opens a Stripe checkout on the existing "
+         "£19.99 or £39.99 price with the course or series named above the Pay button. Off, or if Stripe refuses, "
+         "/buy sends the buyer to the Payment Link. The site uses /buy only once viaApp is true in landing-page/checkout.js."),
         ("ADMIN_TEST_EMAILS", "Addresses treated as test accounts", False,
          "Optional, comma-separated. Our own domain and example.com are always treated as tests."),
         ("OUTREACH_DAILY_LIMIT", "Outreach emails a day", False,
@@ -4239,13 +5339,19 @@ async def admin_system(credentials=Depends(_check_admin)):
          "Optional. Set to off to stop the daily batch without a deploy (pausing in Admin → Outreach does the same)."),
         ("ANTHROPIC_API_KEY", "News briefs", False,
          "Optional. Lets Claude write the short brief shown when a news item is opened. Without it, briefs use the article's opening paragraphs."),
+        ("META_PIXEL_ID", "Meta Pixel (dataset id)", False,
+         "Optional. With it, the My CPD pages show the cookie banner and, after Accept, load the pixel. Without it nothing from Meta loads."),
+        ("META_CAPI_TOKEN", "Meta Conversions API access token", False,
+         "Optional. With META_PIXEL_ID, sends page views, course views, free-course orders (Lead) and purchases from this server, only for visitors who accepted the cookie banner."),
+        ("META_TEST_EVENT_CODE", "Meta test events code", False,
+         "Optional, for checking in Events Manager → Test events. Remove it afterwards."),
         ("NEWS_SCHEDULER", "News checks", False,
          "Optional. Set to off to stop the news checks behind the admin sidebar. See Admin → News."),
         ("FREE_FOLLOWUP", "Free-course follow-up emails", False,
          "Optional. off (default), dry_run (works out who would get what, sends nothing) or on. "
          "Turn on only once Matt has approved every email's text. See Admin → Follow-up."),
         ("FREE_FOLLOWUP_PRICE_RISE", "Follow-up: the price-rise email", False,
-         "Optional. off (default) or on. Set on only once the £99 line is live on meridiancpd.co.uk; the email then goes once, 1 to 23 December, while checkout still charges £79, and the £79 what's-next email carries the January heads-up."),
+         "Optional. off (default) or on. Set on only once the £99 line is live on meridiancpd.co.uk; the email then goes once, 1 to 31 December, while checkout still charges £79, and the £79 what's-next email carries the January heads-up."),
         ("FREE_FOLLOWUP_CONSENT", "Follow-up: who gets the sales emails", False,
          "Optional. yes_only (default): only members who said yes to hearing from us. not_no: also those who never answered."),
         ("FREE_FOLLOWUP_DAILY_LIMIT", "Follow-up emails a day", False,
@@ -4270,8 +5376,9 @@ async def admin_system(credentials=Depends(_check_admin)):
         for label, url in _files(cid):
             try:
                 async with httpx.AsyncClient(timeout=6) as client:
-                    r = await client.head(url)
-                out.append((label, r.status_code))
+                    # A GET that reads only the status: signed addresses are made for GET.
+                    async with client.stream("GET", url) as r:
+                        out.append((label, r.status_code))
             except Exception:
                 out.append((label, None))
         return cid, out
