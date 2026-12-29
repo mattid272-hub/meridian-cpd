@@ -96,6 +96,7 @@ db = {
 main.supabase = types.SimpleNamespace(table=lambda t: Q(db, t),
     storage=types.SimpleNamespace(from_=lambda b: types.SimpleNamespace(download=lambda f: (_ for _ in ()).throw(RuntimeError("no catalogue")))))
 main._refresh_under_review = lambda: None
+main.followup._fetch_annual_pence = lambda: 7900   # the annual price checkout charges, as read from Stripe
 main.UNDER_REVIEW.clear()
 
 SESSIONS = {
@@ -347,7 +348,7 @@ r = c.get("/my-cpd/dashboard", cookies=BEA); t = flat(r.text)
 your_series = t.split("<h2>Your series</h2>", 1)[1].split("</section>", 1)[0] if "<h2>Your series</h2>" in t else ""
 check("a single buyer's dashboard: only the series held in Your series, the completed row, the upsell, course cards link to the course page",
       "Field Work: Insulation" in your_series and "Field Work: Heating" not in your_series and "<h2>Completed</h2>" in t
-      and 'href="/my-cpd/course/MER-ALL-020"' in t and "Upgrade to Annual — £79/year" in t and "Pay Per Course" in t)
+      and 'href="/my-cpd/course/MER-ALL-020"' in t and "Upgrade to Annual, £79 a year →" in t and "Pay Per Course" in t)
 r = c.get("/my-cpd/dashboard", cookies=NIA); t = flat(r.text)
 check("a new buyer: their course with Read now, no series row", 'href="/download/MER-DEA-001" target="_blank" rel="noopener">Read now' in t
       and 'href="/my-cpd/course/MER-DEA-001"' in t and "Your series" not in t)
