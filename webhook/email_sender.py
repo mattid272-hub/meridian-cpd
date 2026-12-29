@@ -23,9 +23,51 @@ def consent_token(email: str) -> str:
     return hmac.new(key, f"consent:{email.strip().lower()}".encode(), hashlib.sha256).hexdigest()[:24]
 
 
+class ResendRefused(RuntimeError):
+    """Resend did not accept the email. The message carries Resend's status and its own
+    reason, so the log line says why (rate limit, daily quota, domain, address)."""
+    def __init__(self, status: int, reason: str):
+        self.status, self.reason = status, reason
+        super().__init__(f"Resend refused ({status}): {reason}")
+
+
+# Resend answers 429 for its per-second rate limit and for a used-up quota, and 5xx for a
+# hiccup on its side. Two short retries clear a rate limit; a used-up quota still fails,
+# with its reason in the log.
+RETRY_STATUSES = {429, 500, 502, 503, 504}
+RETRY_WAITS = (1.0, 3.0)
+
+
+async def post_to_resend(payload: dict) -> httpx.Response:
+    """Posts one email to Resend, with the short retries above. Returns the final response;
+    the caller decides what a refusal means."""
+    import asyncio
+    api_key = os.environ.get("RESEND_API_KEY", "")
+    async with httpx.AsyncClient() as client:
+        for attempt in range(len(RETRY_WAITS) + 1):
+            try:
+                r = await client.post(RESEND_API, headers={"Authorization": f"Bearer {api_key}"},
+                                      json=payload, timeout=30)
+            except httpx.TransportError as e:
+                # Never reached Resend (connection dropped or timed out): try again, then say why.
+                if attempt == len(RETRY_WAITS):
+                    raise ResendRefused(0, f"could not reach Resend: {type(e).__name__} {e}")
+                await asyncio.sleep(RETRY_WAITS[attempt])
+                continue
+            if r.status_code < 400 or r.status_code not in RETRY_STATUSES or attempt == len(RETRY_WAITS):
+                return r
+            try:
+                wait = float(r.headers.get("retry-after", RETRY_WAITS[attempt]))
+            except (TypeError, ValueError):
+                wait = RETRY_WAITS[attempt]
+            await asyncio.sleep(min(max(wait, 0.5), 10.0))
+    return r
+
+
 async def _send(to_email: str, to_name: str, subject: str, body: str, attachments: list[dict] | None = None):
     """Send email via Resend API."""
-    api_key = os.environ["RESEND_API_KEY"]
+    if not os.environ.get("RESEND_API_KEY"):
+        raise ResendRefused(0, "RESEND_API_KEY is not set")
 
     payload: dict = {
         "from": f"{FROM_NAME} <{FROM_EMAIL}>",
@@ -37,14 +79,9 @@ async def _send(to_email: str, to_name: str, subject: str, body: str, attachment
     if attachments:
         payload["attachments"] = attachments
 
-    async with httpx.AsyncClient() as client:
-        r = await client.post(
-            RESEND_API,
-            headers={"Authorization": f"Bearer {api_key}"},
-            json=payload,
-            timeout=30,
-        )
-        r.raise_for_status()
+    r = await post_to_resend(payload)
+    if r.status_code >= 400:
+        raise ResendRefused(r.status_code, (r.text or "")[:300])
 
 
 async def _fetch_pdf(url: str) -> bytes | None:

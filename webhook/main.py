@@ -33,6 +33,7 @@ import httpx
 from supabase import create_client
 
 from email_sender import send_course_email, send_certificate_email, send_reflection_email, send_unsubscribe_goodbye_email, consent_token
+import email_sender
 from certificate_generator import generate_certificate
 from cpd_record import generate_cpd_record
 from course_text import COURSE_TEXT
@@ -2885,6 +2886,8 @@ async def dashboard_login_page(request: Request):
         msg_html = '<div class="msg-err">That link has expired or is invalid. Please request a new one.</div>'
     elif msg == "notfound":
         msg_html = '<div class="msg-err">No account found for that email. Have you purchased a course?</div>'
+    elif msg == "sendfail":
+        msg_html = '<div class="msg-err">We couldn\'t send the email just now. Please try again in a minute, or email hello@meridiancpd.co.uk.</div>'
     return HTMLResponse(f"""<!DOCTYPE html>
 <html><head><link rel="preconnect" href="https://fonts.googleapis.com"><link href="https://fonts.googleapis.com/css2?family=Bebas+Neue&family=DM+Sans:opsz,wght@9..40,400;9..40,500;9..40,600;9..40,700&display=swap" rel="stylesheet">
 <title>My CPD — Meridian CPD</title>
@@ -2945,12 +2948,9 @@ async def dashboard_send_link(request: Request):
     # handles the URL. Opening it twice is fine: mail link checkers open links too.
     login_url = f"{BASE_URL}/my-cpd/login/{_login_token(result.data[0]['id'])}"
 
-    # Send magic link email
-    async with httpx.AsyncClient() as client:
-        await client.post(
-            "https://api.resend.com/emails",
-            headers={"Authorization": f"Bearer {os.environ.get('RESEND_API_KEY', '')}"},
-            json={
+    # Send magic link email. Only say "sent" when Resend has accepted it.
+    try:
+        r = await email_sender.post_to_resend({
                 "from": "Meridian CPD <hello@meridiancpd.co.uk>",
                 "to": [email],
                 "subject": "Your Meridian CPD login link",
@@ -2980,8 +2980,13 @@ async def dashboard_send_link(request: Request):
                     Meridian CPD · meridiancpd.co.uk
                   </p>
                 </div>""",
-            },
-        )
+            })
+        refused = f"{r.status_code} {(r.text or '')[:300]}" if r.status_code >= 400 else ""
+    except Exception as e:
+        refused = str(e)
+    if refused:
+        print(f"ERROR sending login link to {email}: {refused}")
+        return RedirectResponse("/my-cpd?msg=sendfail", status_code=302)
 
     return RedirectResponse("/my-cpd?msg=sent", status_code=302)
 
