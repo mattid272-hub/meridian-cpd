@@ -191,14 +191,28 @@ def _exists(db, key: str) -> bool:
     return bool(db.table("news_items").select("id").eq("key", key).limit(1).execute().data)
 
 
+def members_auto() -> bool:
+    """NEWS_MEMBERS_AUTO=on: a new item that passes member_block_reason() goes to My CPD as it
+    arrives, with no admin click. Off by default. Withdraw in Admin still takes one down."""
+    return os.environ.get("NEWS_MEMBERS_AUTO", "off").strip().lower() == "on"
+
+
 def _store(db, src: dict, key: str, title: str, url: str, published, summary: str, tags: list) -> bool:
     if _exists(db, key):
         return False
-    db.table("news_items").insert({
+    row = {
         "key": key, "source": src["name"], "kind": src["kind"], "title": title[:300], "url": url,
         "published_at": _iso(published) or _iso(utcnow()), "summary": summary, "tags": tags,
         "dismissed": False,
-    }).execute()
+    }
+    if members_auto() and not member_block_reason(row):
+        try:
+            db.table("news_items").insert({**row, "member_visible": True,
+                                           "member_approved_at": _iso(utcnow())}).execute()
+            return True
+        except Exception as e:      # the member columns are not there yet: store it unshared
+            print(f"News: could not share a new item with members automatically ({type(e).__name__}); stored unshared")
+    db.table("news_items").insert(row).execute()
     return True
 
 

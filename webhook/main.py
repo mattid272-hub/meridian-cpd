@@ -5080,7 +5080,7 @@ async def admin_news(tag: str = "", hidden: int = 0, notice: str = "", credentia
         Government feeds keep only items on assessment, retrofit, EPC, building regulations and related topics.
         Watched pages produce one "Page updated" item when their content changes.</p>
       <p class="note" style="margin-bottom:12px">Show to members puts an item on My CPD (five at most, newest first). Nothing goes
-        there unless it is switched on here. Only the GOV.UK feeds can reach members; items naming a scheme, accreditation or
+        there unless it is switched on here{" (new items that pass the rule are switched on as they arrive: NEWS_MEMBERS_AUTO is on)" if news.members_auto() else ""}. Only the GOV.UK feeds can reach members; items naming a scheme, accreditation or
         lodging software, watched-page notices and anything dated ahead are kept from members even if switched on.</p>
       {briefs_html}
       <div style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:14px">
@@ -5465,6 +5465,8 @@ async def admin_system(credentials=Depends(_check_admin)):
          "Optional, for checking in Events Manager → Test events. Remove it afterwards."),
         ("NEWS_SCHEDULER", "News checks", False,
          "Optional. Set to off to stop the news checks behind the admin sidebar. See Admin → News."),
+        ("NEWS_MEMBERS_AUTO", "News on My CPD without a click", False,
+         "Optional. off (default) or on. On: a new GOV.UK item that passes the member rule is shown on My CPD as it arrives. Withdraw in Admin, News still takes one down."),
         ("FREE_FOLLOWUP", "Free-course follow-up emails", False,
          "Optional. off (default), dry_run (works out who would get what, sends nothing) or on. "
          "Turn on only once Matt has approved every email's text. See Admin → Follow-up."),
