@@ -7,7 +7,7 @@ const assert = (c, m) => { if (!c) { console.error("FAIL " + m); process.exit(1)
 const SINGLE = "https://buy.stripe.com/9B6bJ0bsefk72j02zE73G00", SERIES = "https://buy.stripe.com/7sYaEWfIu8VJ7Dkdei73G02";
 
 function run(src) {
-  const links = [SINGLE + "?client_reference_id=MER-DEA-004", "https://buy.stripe.com/fZufZgbse3BpcXE7TY73G01"].map((h) => {
+  const links = [SINGLE + "?client_reference_id=MER-DEA-004", "https://buy.stripe.com/ANNUAL99LINKID"].map((h) => {
     const a = { attrs: { href: h }, getAttribute(k) { return this.attrs[k]; }, setAttribute(k, v) { this.attrs[k] = v; } };
     return a;
   });
@@ -30,7 +30,7 @@ assert(t.co.buyLink(SINGLE, "MER-ALL-022", "") === "https://app.meridiancpd.co.u
 assert(t.co.buyLink(SINGLE, "MER-DEA-001", "MERIDIAN10") === "https://app.meridiancpd.co.uk/buy/MER-DEA-001?code=MERIDIAN10", "on: promo");
 assert(t.co.buyLink(SERIES, "FW-HEATING", "") === "https://app.meridiancpd.co.uk/buy/FW-HEATING", "on: series link");
 assert(t.links[0].attrs.href === "https://app.meridiancpd.co.uk/buy/MER-DEA-004", "on: home page course button rewritten");
-assert(t.links[1].attrs.href === "https://buy.stripe.com/fZufZgbse3BpcXE7TY73G01", "on: annual left alone");
+assert(t.links[1].attrs.href === "https://buy.stripe.com/ANNUAL99LINKID", "on: annual left alone");
 
 // consent.js: the click handler reads /buy links as a course or series checkout
 const consent = fs.readFileSync(path.join(site, "consent.js"), "utf8");

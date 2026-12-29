@@ -22,8 +22,8 @@
   var PIXEL_ID = attr("data-pixel") || "1133939432819396";
   var CAPI = attr("data-capi") || "https://app.meridiancpd.co.uk/meta/event";
   var PRIVACY = "https://meridiancpd.co.uk/privacy.html#cookies";
-  // Prices sent with InitiateCheckout. Update with the price rise on 1 January 2027 (annual to £99).
-  var ANNUAL_LINK = "fZufZgbse3BpcXE7TY73G01", ANNUAL_PRICE = 79;
+  // Prices sent with InitiateCheckout.
+  var ANNUAL_LINK = "ANNUAL99LINKID", ANNUAL_PRICE = 99;
   var SERIES_LINK = "7sYaEWfIu8VJ7Dkdei73G02", SERIES_PRICE = 39.99, COURSE_PRICE = 19.99;
   if (!/^\d+$/.test(PIXEL_ID)) return;
 

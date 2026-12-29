@@ -408,7 +408,7 @@ check("the founder-rate line is word for word where the January price appears",
 check("the founder-rate line is the site's wording, word for word",
       followup.FOUNDER_RATE == "Subscribe before then and you keep £79 for as long as you stay.")
 _site = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "landing-page", "courses.html"), encoding="utf-8").read()
-check("and that wording is on the site's subscription card", followup.FOUNDER_RATE in _site)
+check("and after the switch the site no longer carries it", followup.FOUNDER_RATE not in _site)
 check("'then' follows a sentence that names 1 January 2027, in both emails that carry it",
       "1 January 2027. " + followup.FOUNDER_RATE in on79 and "1 January 2027. " + followup.FOUNDER_RATE in v["price"])
 os.environ.pop("FREE_FOLLOWUP_PRICE_RISE")
@@ -438,10 +438,10 @@ check("the filler lines are gone",
 _, nt, nh = followup.render_next("Jo", "x", "u", 79)
 SUB79 = followup.SUBSCRIBE_URLS[79]
 _, pt, ph = followup.render_price("Jo", "u")
-check("the annual links to the site's Subscribe link (STRIPE_SUB), in text and HTML",
+check("the £79 emails keep the £79 link; the site has moved to the £99 link",
       SUB79 == "https://buy.stripe.com/fZufZgbse3BpcXE7TY73G01"
       and all(SUB79 in t for t in (nt, nh, pt, ph))
-      and "const STRIPE_SUB    = '" + SUB79 + "'" in open(os.path.join(os.path.dirname(__file__), "..", "..", "landing-page", "courses.html")).read())
+      and "const STRIPE_SUB    = '" + SUB79 + "'" not in open(os.path.join(os.path.dirname(__file__), "..", "..", "landing-page", "courses.html")).read())
 check("each series links to its own card on courses.html at £39.99",
       all(f"{n}: https://meridiancpd.co.uk/courses.html#fw-{n.lower()}" in t and "£39.99" in t
           for n in ("Insulation", "Heating", "Ventilation", "Moisture") for t in (nt, pt))
