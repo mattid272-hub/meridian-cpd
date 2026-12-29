@@ -263,7 +263,9 @@ main.UNDER_REVIEW.add("MER-ALL-021")
 r = c.get("/download/MER-ALL-021/notes", cookies=cookie); assert r.status_code == 200 and "being updated" in r.text
 main.UNDER_REVIEW.discard("MER-ALL-021")
 r = c.get("/my-cpd/dashboard", cookies=cookie); assert r.status_code == 200
-assert r.text.count("Part 1 of 3 · Field Work: Insulation") == 1 and "Part 3 of 3" in r.text
+# Phase 2: a course can sit in several rows; the flat results list holds each course once
+results = r.text.split('<section class="results"', 1)[1]
+assert results.count("Part 1 of 3 · Field Work: Insulation") == 1 and "Part 3 of 3" in results
 assert "/download/MER-ALL-020/notes" in r.text and "Download slides" in r.text
 assert "Field Work: Insulation" in main._course_label("MER-ALL-021") and "Part 3 of 3" in main._course_label("MER-ALL-021")
 print("9 deck and notes download routes; dashboard shows the part and both files")
@@ -287,11 +289,15 @@ assert [a["filename"] for a in att] == ["MER-DEA-002.pdf"] and "Part " not in bo
 print("10 course email: slides plus notes attached, series position and the held part explained")
 
 # 11. Admin: the system check looks for both files of a deck course
+class FakeStream:
+    def __init__(s, code): s.status_code = code
+    async def __aenter__(s): return s
+    async def __aexit__(s, *a): return False
 class FakeHTTP:
     def __init__(s, **k): pass
     async def __aenter__(s): return s
     async def __aexit__(s, *a): return False
-    async def head(s, url): return types.SimpleNamespace(status_code=404 if url.endswith("MER-ALL-021.pdf") else 200)
+    def stream(s, m, url): return FakeStream(404 if url.endswith("MER-ALL-021.pdf") else 200)
 main.httpx.AsyncClient = FakeHTTP
 r = c.get("/admin/system", auth=("admin", "test-admin")); t = " ".join(r.text.split()); assert r.status_code == 200
 n_live = sum(1 for k in main.COURSES if k != "SUBSCRIPTION" and main.is_available(k))

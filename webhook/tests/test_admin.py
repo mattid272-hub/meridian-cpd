@@ -69,11 +69,15 @@ main.supabase = types.SimpleNamespace(table=lambda t: Q(db, t),
     storage=types.SimpleNamespace(from_=lambda b: types.SimpleNamespace(download=lambda f: (_ for _ in ()).throw(RuntimeError("no catalogue")))))
 main._refresh_under_review = lambda: None
 
+class FakeStream:
+    def __init__(s, code): s.status_code = code
+    async def __aenter__(s): return s
+    async def __aexit__(s, *a): return False
 class FakeHTTP:
     def __init__(s, **k): pass
     async def __aenter__(s): return s
     async def __aexit__(s, *a): return False
-    async def head(s, url): return types.SimpleNamespace(status_code=404 if "MER-DEA-005" in url else 200)
+    def stream(s, m, url): return FakeStream(404 if "MER-DEA-005" in url else 200)
 main.httpx.AsyncClient = FakeHTTP
 
 c = TestClient(main.app, follow_redirects=False)
