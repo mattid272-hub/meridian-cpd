@@ -145,7 +145,7 @@ check("the free-course links open the free course", idx.count('href="courses.htm
       and '>Claim your first course free</a> with code <strong style="color:var(--accent)">MERIDIAN10</strong> at checkout.' in idx)
 bare = [h for h in re.findall(r'href="(https://buy\.stripe\.com/[^"]*)"', idx + crs) if "client_reference_id" not in h]
 check("every Stripe link left without a reference is the annual subscription", bare and all("ANNUAL99LINKID" in h for h in bare))
-check("the annual buttons stay direct to Stripe", idx.count('href="https://buy.stripe.com/ANNUAL99LINKID" class="btn-p">Get Full Access') == 3)
+check("the annual buttons stay direct to Stripe", idx.count('href="https://buy.stripe.com/ANNUAL99LINKID" class="btn-p">Get Full Access, &#163;99 a year</a>') == 4)
 check("course window: the £19.99 button names what it buys",
       "Buy Part ${c.part} only, £19.99" in crs and "Buy this course, £19.99" in crs and "Enrol" not in crs)
 check("course window: the £39.99 button names the series", "Buy the ${escHtml(s.title.replace('Field Work: ', ''))} series, ${SERIES_PRICE}" in crs

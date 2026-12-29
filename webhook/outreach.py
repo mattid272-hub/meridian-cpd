@@ -109,7 +109,7 @@ I'm a practising assessor and I built Meridian CPD because I was that person. I 
 
 Start with the free one. "RdSAP 10: What's Changed and Why" is two CPD hours, certificate included, free with the code MERIDIAN10 at meridiancpd.co.uk. Read it when it suits you, confirm you've completed it, and your certificate arrives straight away, with a number anyone, including your scheme, can check at meridiancpd.co.uk/verify.
 
-If it works for you, the annual subscription is every course in the library, plus every new one we add.
+If it works for you, the annual subscription is every course in the library, plus every new course added during your year.
 
 If this isn't for you, the unsubscribe link below works, and that's the end of it.
 
@@ -126,7 +126,7 @@ Privacy: meridiancpd.co.uk/privacy.html
 <p style="{p}">Every assessor knows the feeling. The renewal reminder lands, you open your CPD record, and the year that was meant to be full of webinars and reading has somehow got away from you. Six weeks left, or four, or two, and the hours still have to be real, evidenced and ready to show your scheme.</p>
 <p style="{p}">I'm a practising assessor and I built Meridian CPD because I was that person. I wanted CPD I could actually use on the job, written by people who do the job, that I could get through in an evening and have the certificate in my hand the same night. It didn't exist, so I made it. I love doing it, and I'd like you to try it.</p>
 <p style="{p}"><strong>Start with the free one.</strong> &ldquo;RdSAP 10: What's Changed and Why&rdquo; is two CPD hours, certificate included, free with the code <strong>MERIDIAN10</strong> at <a href="{escape(site_link)}" {link}>meridiancpd.co.uk</a>. Read it when it suits you, confirm you've completed it, and your certificate arrives straight away, with a number anyone, including your scheme, can check at <a href="{verify}" {link}>meridiancpd.co.uk/verify</a>.</p>
-<p style="{p}">If it works for you, the annual subscription is every course in the library, plus every new one we add.</p>
+<p style="{p}">If it works for you, the annual subscription is every course in the library, plus every new course added during your year.</p>
 <p style="margin:0 0 24px">If this isn't for you, the unsubscribe link below works, and that's the end of it.</p>
 {SIGNATURE_HTML}
 <p style="margin:24px 0 0;font-size:11px;line-height:16px;color:{SMALL}">We found your work address on the public assessor register. If you'd rather not hear from us: <a href="{unsubscribe_url}" style="color:{SMALL}">unsubscribe</a>. Privacy: <a href="{privacy}" style="color:{SMALL}">meridiancpd.co.uk/privacy.html</a></p>
