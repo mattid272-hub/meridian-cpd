@@ -57,7 +57,10 @@ def coupon_id() -> str:
 
 
 def subscription_link() -> str:
-    return (os.environ.get("STRIPE_SUBSCRIPTION_LINK", "").strip() or DEFAULT_SUBSCRIPTION_LINK)
+    # One Railway value serves My CPD and the referral page: STRIPE_LINK_SUBSCRIPTION
+    # (STRIPE_SUBSCRIPTION_LINK, the name first used here, is still read).
+    return (os.environ.get("STRIPE_LINK_SUBSCRIPTION", "").strip()
+            or os.environ.get("STRIPE_SUBSCRIPTION_LINK", "").strip() or DEFAULT_SUBSCRIPTION_LINK)
 
 
 def _g(obj, key, default=None):
