@@ -840,7 +840,7 @@
     .series-price small { font-family: var(--body); font-size: .78rem; color: var(--muted-d); margin-left: .4rem; letter-spacing: 0; }
     .series-acts { display: flex; gap: .5rem; }
     .series-acts .card-btn-buy { flex: 1; text-align: center; }
-    /* Reading order: the series, then the £79 strip, then the single courses. The strip's
+    /* Reading order: the series, then the £99 strip, then the single courses. The strip's
        lines stay where they are in this file (other work edits them); flex order places it. */
     body { display: flex; flex-direction: column; }
     .page-hero, .series-grid { order: -2; }
@@ -907,7 +907,7 @@
     <li><a href="courses.html" class="active">Courses</a></li>
     <li><a href="index.html#offer">Pricing</a></li>
     <li><a href="index.html#faq">FAQ</a></li>
-    <li><a href="https://buy.stripe.com/fZufZgbse3BpcXE7TY73G01" class="nav-btn">Subscribe — £79/yr</a></li>
+    <li><a href="https://buy.stripe.com/9B600i7bY0pd1eWa2673G03" class="nav-btn">Subscribe, £99 a year</a></li>
   </ul>
 </nav>
 
@@ -991,9 +991,9 @@
     </ul>
   </div>
   <div class="sub-strip-right">
-    <div class="sub-price-big">£79</div>
-    <p class="sub-price-per">per year for the whole library<br>£79 a year until 31 December. £99 from 1 January 2027. Subscribe before then and you keep £79 for as long as you stay.</p>
-    <a href="https://buy.stripe.com/fZufZgbse3BpcXE7TY73G01" class="btn-p">Get Annual Access</a>
+    <div class="sub-price-big">£99</div>
+    <p class="sub-price-per">per year for the whole library</p>
+    <a href="https://buy.stripe.com/9B600i7bY0pd1eWa2673G03" class="btn-p">Get Annual Access</a>
   </div>
 </div>
 
@@ -1041,7 +1041,7 @@
 <script>
 // ── Course data ──────────────────────────────────────────────────────────────
 const STRIPE_SINGLE = 'https://buy.stripe.com/9B6bJ0bsefk72j02zE73G00';
-const STRIPE_SUB    = 'https://buy.stripe.com/fZufZgbse3BpcXE7TY73G01';
+const STRIPE_SUB    = 'https://buy.stripe.com/9B600i7bY0pd1eWa2673G03';
 // The £39.99 Field Work series Payment Link (see webhook/DEPLOY.md). Empty until it is
 // created in Stripe: the series buttons stay hidden while it is empty.
 const STRIPE_SERIES = 'https://buy.stripe.com/7sYaEWfIu8VJ7Dkdei73G02';
@@ -2071,7 +2071,6 @@ function openModal(courseId) {
       seriesBtn = `<a href="${getSeriesLink(c.series)}" target="_blank" rel="noopener" class="btn-s">Buy the ${escHtml(s.title.replace('Field Work: ', ''))} series, ${SERIES_PRICE}</a>`;
     }
     seriesNote = ` Each part is its own course with its own certificate. Annual subscribers already have every part in their library, so there is no need to buy the series.`;
-    // (the annual price line, ANNUAL_NOTE, is appended to every modal's note below)
   } else {
     seriesBox.innerHTML = '';
     seriesBox.style.display = 'none';
@@ -2080,17 +2079,16 @@ function openModal(courseId) {
   const link = getStripeLink(c.id);
   // The button says what it buys: this one part of a series, or this course.
   const buyLabel = s ? `Buy Part ${c.part} only, £19.99` : `Buy this course, £19.99`;
-  const ANNUAL_NOTE = ` £79 a year until 31 December. £99 from 1 January 2027. Subscribe before then and you keep £79 for as long as you stay.`;
   const promoNote = (promoCode
     ? `<strong>Code "${promoCode}" will be applied at checkout.</strong>`
     : c.free
       ? `Use code <strong>MERIDIAN10</strong> to get this course free.`
-      : `Have a code? Enter it above or at Stripe checkout. Annual subscribers get every course free.`) + seriesNote + ANNUAL_NOTE;
+      : `Have a code? Enter it above or at Stripe checkout. Annual subscribers get every course free.`) + seriesNote;
 
   document.getElementById('modalActions').innerHTML = `
     <a href="${link}" target="_blank" rel="noopener" class="btn-p">${buyLabel}</a>
     ${seriesBtn}
-    <a href="${STRIPE_SUB}" target="_blank" rel="noopener" class="btn-s">Annual Access — £79/yr</a>`;
+    <a href="${STRIPE_SUB}" target="_blank" rel="noopener" class="btn-s">Annual Access, £99 a year</a>`;
   document.getElementById('modalPromoNote').innerHTML = promoNote;
 
   document.getElementById('modalOverlay').classList.add('open');

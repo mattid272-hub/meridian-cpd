@@ -423,8 +423,8 @@ check("courses.html: single courses heading with the free course", "Single cours
 check("courses.html: no course counts (tab labels, results line, nation note)",
       "countAll" not in html and "resultsMeta" not in html and "Showing <span>" not in html
       and "' of ' + COURSES.length" not in html and "Courses that apply in ' + name" in html)
-check("courses.html: the annual strip carries the £99 line PR #56 merged",
-      '<p class="sub-price-per">per year for the whole library<br>£79 a year until 31 December. £99 from 1 January 2027. Subscribe before then and you keep £79 for as long as you stay.</p>' in html and "seriesNote = ` Each part is its own course" in html)
+check("courses.html: the annual strip is £99 a year with no price-rise line (after 1 January 2027)",
+      '<div class="sub-price-big">£99</div>' in html and '<p class="sub-price-per">per year for the whole library</p>' in html and "31 December" not in html and "seriesNote = ` Each part is its own course" in html)
 check("courses.html: each series card carries its anchor (courses.html#fw-moisture) and is scrolled into view on load and on a hash change",
       'id="${seriesAnchor(sid)}"' in html and "return sid.toLowerCase();" in html
       and all(sid in html for sid in ("'FW-INSULATION'", "'FW-HEATING'", "'FW-VENTILATION'", "'FW-MOISTURE'"))

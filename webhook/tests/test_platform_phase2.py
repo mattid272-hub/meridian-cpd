@@ -263,7 +263,7 @@ courses = (ROOT / "landing-page" / "courses.html").read_text(encoding="utf-8")
 unent = lambda h: h.replace("&#163;", "£").replace("&pound;", "£")
 for name, html in (("index.html", index), ("courses.html", courses)):
     check(f"{name}: no course count", not COUNT.search(html.split("const ALL_COURSES = [", 1)[0] + (html.split("\n];", 1)[1] if "\n];" in html else "")))
-    check(f"{name}: PR #56's line word for word", PR56 in unent(html))
+    check(f"{name}: the price-rise line is gone after the switch, and no £79 offer is left", PR56 not in unent(html) and "£79/" not in unent(html) and "£79 a year" not in unent(html))
 hero = index.split('<section id="hero">', 1)[1].split("</section>", 1)[0]
 hero_css = index.split("/* ── SECTION 1: HERO", 1)[1].split("/* ── SECTION", 1)[0]
 check("index.html: the hero shows the platform (My certificates, poster template), not stock imagery",

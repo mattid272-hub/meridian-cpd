@@ -100,8 +100,10 @@ SAT = datetime(2026, 10, 24, 10, 0, tzinfo=outreach.UK)
 # ── The email itself ──
 subject, text, html = outreach.render("Jo", "https://app.meridiancpd.co.uk/unsubscribe?email=x&token=y")
 check("email greets by first name", text.startswith("Hello Jo,"))
-check("email has the free code, the price, the deadline and the unsubscribe link",
-      all(w in text for w in ("MERIDIAN10", "£79", outreach.OFFER_DEADLINE, "unsubscribe?email=x&token=y", "privacy.html")))
+check("email has the free code, the unsubscribe link and the privacy link",
+      all(w in text for w in ("MERIDIAN10", "unsubscribe?email=x&token=y", "privacy.html")))
+check("the cold email names no price and no deadline (the annual price changes on 1 January 2027)",
+      all(w not in t for t in (text, html) for w in ("£", "31 December", "join before")))
 check("html carries the same link", "unsubscribe?email=x&token=y" in html and "MERIDIAN10" in html)
 check("sign-off is the hello@ signature: no company name in the name lines, trading line and logo in the small print",
       "Meridian CPD (FistralAI" not in text and "Meridian CPD (FistralAI" not in html
